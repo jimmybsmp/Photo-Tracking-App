@@ -33,6 +33,12 @@ import { startHistory, undo } from '@/state/history';
 import { setIdentity } from '@/lib/identity';
 import { buildDelta, mergeDelta } from '@/lib/delta';
 import { normalizeElvisConfig, type ElvisConfig } from '@/lib/elvis/types';
+import { highResPreviewCandidates } from '@/lib/elvis/link';
+import {
+  buildOpticPlanStatusExport,
+  mergeOpticPlanPackage,
+  parseOpticPlanPayload,
+} from '@/lib/opticplanImport';
 import { io, linkShot, lookupAsset, shareProject, syncNow, unlinkShot, useSyncStore } from '@/lib/elvis/autoSync';
 import { sharedPayload } from '@/lib/elvis/sharedFile';
 import { packDelta, unpackDelta } from '@/lib/projectFiles';
@@ -969,6 +975,213 @@ async function main() {
 
     check('across all of it, no photo in Elvis was written to', server.state.updates.length === 0 && server.state.uploads.every((u: { id: string }) => !/^A\d+$/.test(u.id)), server.state.updates);
     await server.close();
+  }
+
+  // High-res Elvis preview candidate selection for executive review
+  {
+    const psdHit = {
+      id: 'P1',
+      name: 'IMG_4821_retouched.psd',
+      originalUrl: 'https://dam.example.com/file/P1/IMG_4821_retouched.psd',
+      previewUrl: 'https://dam.example.com/preview/P1/previews/maxWidth_600_maxHeight_600.jpg',
+      thumbnailUrl: 'https://dam.example.com/preview/P1/previews/maxWidth_200_maxHeight_200.jpg',
+      metadata: { filename: 'IMG_4821_retouched.psd' },
+    };
+    const psdCandidates = highResPreviewCandidates(psdHit);
+    check(
+      'PSD asset skips non-web originalUrl and prioritizes 3200px & 2400px dynamic Elvis previews',
+      psdCandidates.length === 4 &&
+        psdCandidates[0].url.includes('maxWidth_3200_maxHeight_3200') &&
+        psdCandidates[0].tier === 'elvis-highres' &&
+        psdCandidates[1].url.includes('maxWidth_2400_maxHeight_2400') &&
+        psdCandidates[2].url === psdHit.previewUrl &&
+        psdCandidates[3].url === psdHit.thumbnailUrl,
+      psdCandidates,
+    );
+
+    const jpgHit = {
+      id: 'J1',
+      name: 'IMG_4822.jpg',
+      originalUrl: 'https://dam.example.com/file/J1/IMG_4822.jpg',
+      previewUrl: 'https://dam.example.com/preview/J1/IMG_4822.jpg',
+      thumbnailUrl: 'https://dam.example.com/thumbnail/J1/IMG_4822.jpg',
+      metadata: { filename: 'IMG_4822.jpg' },
+    };
+    const jpgCandidates = highResPreviewCandidates(jpgHit);
+    check(
+      'JPEG asset prioritizes full originalUrl first, then synthesized dynamic high-res previews',
+      jpgCandidates[0].url === jpgHit.originalUrl &&
+        jpgCandidates[0].tier === 'elvis-original' &&
+        jpgCandidates[1].url === 'https://dam.example.com/preview/J1/previews/maxWidth_3200_maxHeight_3200.jpg' &&
+        jpgCandidates[2].url === 'https://dam.example.com/preview/J1/previews/maxWidth_2400_maxHeight_2400.jpg',
+      jpgCandidates,
+    );
+  }
+
+  // OpticPlan -> PhotoTrack layout import & status round-trip
+  {
+    const sampleHandoff = {
+      schemaVersion: 'phototrack-handoff.v1',
+      app: 'OpticPlan',
+      exportedAt: '2026-12-07T00:00:00.000Z',
+      event: {
+        name: 'Autumn Gala 2026',
+        venue: 'Grand Hall',
+        date: '2026-12-07',
+        client: 'Foundation',
+        leadPhotographer: 'Alex Rivera',
+      },
+      outlets: [
+        {
+          id: 'press',
+          name: 'Press release',
+          tag: 'PRESS',
+          color: '#1f6fd1',
+          unit: 'Slide',
+          slides: [
+            {
+              slotId: 'sl-1',
+              outletId: 'press',
+              outletTag: 'PRESS',
+              outletName: 'Press release',
+              unit: 'Slide',
+              number: '1',
+              title: 'Opening Keynote',
+              brief: 'Wide view of the stage',
+              places: [
+                {
+                  placeId: 'pl-press-1',
+                  tagKey: 'PRESS:1',
+                  displayTag: 'PRESS Slide 1',
+                  letter: '',
+                  note: 'Center aisle wide',
+                  status: 'planned',
+                  examplePhoto: {
+                    imageId: 'img1',
+                    dataUrl: 'data:image/jpeg;base64,/9j/4AAQSkZJRg==',
+                    caption: 'Test frame',
+                    source: 'slide-direct',
+                    suggestedFilename: 'PRESS_Slide-01.jpg',
+                  },
+                  mainAssignment: {
+                    photographerName: 'Samira Chen',
+                    cameraLabel: 'Cam A',
+                    cueLine: 'Cue 1 · 18:00',
+                  },
+                },
+              ],
+            },
+          ],
+        },
+        {
+          id: 'mag',
+          name: 'Magazine',
+          tag: 'MAG',
+          color: '#c2419a',
+          unit: 'Page',
+          slides: [
+            {
+              slotId: 'sl-2',
+              outletId: 'mag',
+              outletTag: 'MAG',
+              outletName: 'Magazine',
+              unit: 'Page',
+              number: '4',
+              title: 'Dinner Spread',
+              brief: '',
+              places: [
+                { placeId: 'pl-mag-4a', tagKey: 'MAG:4A', displayTag: 'MAG Page 4A', letter: 'A', note: 'Left full bleed', status: 'planned' },
+                { placeId: 'pl-mag-4b', tagKey: 'MAG:4B', displayTag: 'MAG Page 4B', letter: 'B', note: 'Right detail', status: 'planned' },
+              ],
+            },
+          ],
+        },
+        {
+          id: 'vip-book',
+          name: 'VIP Book',
+          tag: 'VIP',
+          color: '#f59e0b',
+          unit: 'Plate',
+          slides: [
+            {
+              slotId: 'sl-3',
+              outletId: 'vip-book',
+              outletTag: 'VIP',
+              outletName: 'VIP Book',
+              unit: 'Plate',
+              number: '1',
+              title: 'Arrivals Portrait',
+              places: [{ placeId: 'pl-vip-1', tagKey: 'VIP:1', displayTag: 'VIP Plate 1', letter: '', note: '', status: 'planned' }],
+            },
+          ],
+        },
+      ],
+    };
+
+    const pkg = parseOpticPlanPayload(JSON.stringify(sampleHandoff));
+    const importMock = async (dataUrl: string, fileName: string) => fakeAsset(fileName, new TextEncoder().encode(dataUrl));
+    const first = await mergeOpticPlanPackage(emptyDocument(), pkg, { importDataUrl: importMock });
+
+    check('OpticPlan import sets shoot header and creates custom outlet property', first.doc.header.event === 'Autumn Gala 2026' && first.doc.header.name === 'Alex Rivera' && first.summary.propertiesCreated === 1);
+    check('OpticPlan import creates 4 layout slots across Press release, Magazine, and VIP Book', first.summary.rowsAdded === 4 && first.summary.photosImported === 1);
+
+    const prSlots = layoutSlots(first.doc, 'pr');
+    const magSlots = layoutSlots(first.doc, 'mag');
+    check('Press release layout has Slide 1 with reference photo & photographer context', prSlots.length === 1 && prSlots[0].position === '1' && Boolean(first.doc.rows[prSlots[0].mains[0]]?.imageHash) && first.doc.rows[prSlots[0].mains[0]]?.notes.includes('Samira Chen'), prSlots);
+    check('Magazine layout has 4A and 4B slots in order', magSlots.length === 2 && magSlots[0].position === '4A' && magSlots[1].position === '4B', magSlots);
+
+    // Simulate retoucher work in PhotoTrack, then re-import an updated OpticPlan live sync envelope
+    const prRowId = prSlots[0].mains[0];
+    const workedDoc: TrackerDocument = {
+      ...first.doc,
+      rows: {
+        ...first.doc.rows,
+        [prRowId]: {
+          ...first.doc.rows[prRowId],
+          shotNum: 'IMG_4821',
+          fieldTimes: { ...first.doc.rows[prRowId].fieldTimes, shotNum: { t: Date.now(), d: 'retoucher-mac', u: 'Jo' } },
+          tracks: {
+            ...first.doc.rows[prRowId].tracks,
+            pr: {
+              ...first.doc.rows[prRowId].tracks.pr,
+              retoucher: 'Jo',
+              pipeline: { ...first.doc.rows[prRowId].tracks.pr.pipeline, retouched: true },
+            },
+          },
+        },
+      },
+    };
+
+    const liveEnvelope = {
+      schemaVersion: 'opticplan-elvis-sync.v1',
+      kind: 'master',
+      syncId: 'sync-99',
+      savedAt: '2026-12-07T01:00:00.000Z',
+      seq: 2,
+      author: 'Home Desk',
+      role: 'lead',
+      changeSummary: 'Updated title',
+      document: {},
+      phototrack: sampleHandoff,
+    };
+    const parsedLive = parseOpticPlanPayload(JSON.stringify(liveEnvelope));
+    const second = await mergeOpticPlanPackage(workedDoc, parsedLive, { importDataUrl: importMock });
+    check(
+      'Re-importing opticplan-live.json is idempotent and preserves PhotoTrack shot #, retoucher, and stages',
+      second.summary.rowsAdded === 0 &&
+        second.doc.rowIds.length === 4 &&
+        second.doc.rows[prRowId].shotNum === 'IMG_4821' &&
+        second.doc.rows[prRowId].tracks.pr.retoucher === 'Jo' &&
+        second.doc.rows[prRowId].tracks.pr.pipeline.retouched === true,
+      second.summary,
+    );
+
+    const statusExport = buildOpticPlanStatusExport(second.doc);
+    check(
+      'Status export maps PhotoTrack progress back to OpticPlan PRESS:1 and MAG:4A keys',
+      statusExport.statuses['PRESS:1'] === 'retouched' && statusExport.statuses['PR:1'] === 'retouched' && statusExport.statuses['MAG:4A'] === 'planned',
+      statusExport.statuses,
+    );
   }
 
   console.log(failures ? `\n${failures} check(s) failed` : '\nall checks passed');

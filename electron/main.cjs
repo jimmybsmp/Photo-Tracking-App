@@ -468,6 +468,7 @@ ipcMain.handle('elvis:test', async (_event, config) => elvis.test(config));
 ipcMain.handle('elvis:lookup', async (_event, config, text) => elvis.lookup(config, text));
 ipcMain.handle('elvis:assetsById', async (_event, config, ids) => elvis.assetsById(config, ids));
 ipcMain.handle('elvis:listFiles', async (_event, config, folder) => elvis.listFiles(config, folder));
+ipcMain.handle('elvis:listOpticPlanFiles', async (_event, config, folder) => elvis.listOpticPlanFiles(config, folder));
 ipcMain.handle('elvis:fetchImage', async (_event, config, url) => elvis.fetchImage(config, url));
 ipcMain.handle('elvis:findFile', async (_event, config, assetPath) => elvis.findFile(config, assetPath));
 ipcMain.handle('elvis:findRelayFiles', async (_event, config, assetPath) => elvis.findRelayFiles(config, assetPath));

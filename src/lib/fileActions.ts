@@ -3,6 +3,12 @@ import { buildDelta, mergeDelta } from './delta';
 import { getLastDeltaExportAt, setLastDeltaExportAt } from './deltaCursor';
 import { desktop } from './desktop';
 import { clearRecovery } from './autosave';
+import {
+  buildOpticPlanStatusExport,
+  mergeOpticPlanPackage,
+  parseOpticPlanPayload,
+  type OpticPlanImportSummary,
+} from './opticplanImport';
 import { openDelta, openProject, saveDelta, saveProject, suggestedFileName } from './projectFiles';
 import { toast } from './toast';
 
@@ -88,4 +94,65 @@ export async function importDeltaAction() {
     'good',
     6000,
   );
+}
+
+export function formatOpticPlanSummary(summary: OpticPlanImportSummary): string {
+  const outlets = summary.outletsMatched.length ? summary.outletsMatched.join(', ') : 'Layout';
+  const parts: string[] = [];
+  if (summary.rowsAdded) parts.push(`${summary.rowsAdded} added`);
+  if (summary.rowsUpdated) parts.push(`${summary.rowsUpdated} updated`);
+  if (summary.photosImported) parts.push(`${summary.photosImported} ref photo${summary.photosImported === 1 ? '' : 's'}`);
+  if (summary.propertiesCreated) parts.push(`${summary.propertiesCreated} new propert${summary.propertiesCreated === 1 ? 'y' : 'ies'}`);
+  const detail = parts.length ? parts.join(', ') : 'already up to date';
+  return `OpticPlan (${outlets}): ${detail}`;
+}
+
+export async function importOpticPlanTextAction(rawText: string): Promise<OpticPlanImportSummary | null> {
+  try {
+    const pkg = parseOpticPlanPayload(rawText);
+    const { doc, summary } = await mergeOpticPlanPackage(store().doc, pkg);
+    store().applyMergedDoc(doc);
+    toast(formatOpticPlanSummary(summary), 'good', 6000);
+    if (summary.rowsAdded > 0 && store().view === 'overview') {
+      store().setView('layout');
+    }
+    return summary;
+  } catch (err) {
+    toast(err instanceof Error ? err.message : 'Could not import OpticPlan file.', 'bad', 6000);
+    return null;
+  }
+}
+
+export async function importOpticPlanFileAction(): Promise<void> {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = '.json,.phototrack.json,application/json';
+  const file = await new Promise<File | null>((resolve) => {
+    input.onchange = () => resolve(input.files?.[0] ?? null);
+    input.oncancel = () => resolve(null);
+    input.click();
+  });
+  if (!file) return;
+  const text = await file.text();
+  await importOpticPlanTextAction(text);
+}
+
+export function exportOpticPlanStatusAction(): void {
+  const payload = buildOpticPlanStatusExport(store().doc);
+  const count = Object.keys(payload.statuses).length;
+  if (count === 0) {
+    toast('No placed shots with slide/spread numbers to export for OpticPlan yet.', 'info');
+    return;
+  }
+  const json = JSON.stringify(payload, null, 2);
+  const blob = new Blob([json], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = suggestedFileName(store().doc, '.phototrack.json');
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+  toast(`Exported ${count} slot status${count === 1 ? '' : 'es'} for OpticPlan`, 'good', 4500);
 }

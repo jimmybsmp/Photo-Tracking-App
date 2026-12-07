@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { useTrackerStore } from '@/state/useTrackerStore';
+import { useTrackerStore, type ViewMode } from '@/state/useTrackerStore';
 import { redo, startHistory, undo } from '@/state/history';
 import { activeSides, applicableStages } from '@/state/selectors';
 import { propertyList } from '@/state/properties';
@@ -9,12 +9,21 @@ import { debounce } from '@/lib/debounce';
 import { desktop } from '@/lib/desktop';
 import { getIdentity } from '@/lib/identity';
 import { startAutoSync } from '@/lib/elvis/autoSync';
+import { isOpticPlanJsonFileName } from '@/lib/opticplanImport';
 import { parseProjectBytes } from '@/lib/projectFiles';
-import { newProjectAction, openProjectAction, printAction, saveAction } from '@/lib/fileActions';
+import {
+  importOpticPlanFileAction,
+  importOpticPlanTextAction,
+  newProjectAction,
+  openProjectAction,
+  printAction,
+  saveAction,
+} from '@/lib/fileActions';
 import { toast } from '@/lib/toast';
 import type { TrackerDocument } from '@/state/schema';
 import { TopBar } from '@/components/shell/TopBar';
 import { IdentityDialog } from '@/components/shell/IdentityDialog';
+import { ShortcutHelp } from '@/components/shell/ShortcutHelp';
 import { Toasts } from '@/components/shell/Toasts';
 import { useRetouchers } from '@/components/ui/hooks';
 import { Overview } from '@/components/overview/Overview';
@@ -31,6 +40,8 @@ import { QcMarkupModal } from '@/components/modals/QcMarkupModal';
 import { ImportPhotosModal } from '@/components/modals/ImportPhotosModal';
 import { ExecutiveNotificationsHost } from '@/components/shell/ExecutiveNotifications';
 
+const VIEW_SHORTCUTS: ViewMode[] = ['overview', 'shots', 'layout', 'sheet', 'analytics'];
+
 /** One autosave scheduler for the app's lifetime. */
 const autosave = debounce((doc: TrackerDocument) => void writeRecovery(doc), 800);
 
@@ -40,6 +51,7 @@ export default function App() {
   const revision = useTrackerStore((s) => s.revision);
   const [elvisOpen, setElvisOpen] = useState(false);
   const [identityOpen, setIdentityOpen] = useState(() => !getIdentity());
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [globalDragOver, setGlobalDragOver] = useState(false);
   const { promptAndImportFiles } = useFileImport();
   const importRef = useRef<HTMLInputElement>(null);
@@ -53,6 +65,7 @@ export default function App() {
   const modalOpen =
     elvisOpen ||
     identityOpen ||
+    shortcutsOpen ||
     propertiesOpen ||
     compareOpen ||
     Boolean(qcMarkupTarget) ||
@@ -149,9 +162,8 @@ export default function App() {
     return () => offs.forEach((off) => off());
   }, []);
 
-  // Keyboard. Stage hotkeys act on the shot open in the inspector: 1–5 for
-  // the first property it runs in, ⇧1–5 for the second. Nothing fires while
-  // typing in a field or with a dialog up.
+  // Keyboard. Matches OpticPlan (`⌘1–5` workspaces, `?` shortcuts) plus PhotoTrack's
+  // stage hotkeys (`1–5` / `⇧1–5` when a shot is open in the inspector).
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
@@ -174,6 +186,24 @@ export default function App() {
         e.preventDefault();
         void openProjectAction();
         return;
+      }
+      if (mod && !e.shiftKey && !e.altKey) {
+        const viewIdx = /^Digit([1-5])$/.exec(e.code);
+        if (viewIdx && !modalOpen) {
+          const targetView = VIEW_SHORTCUTS[Number(viewIdx[1]) - 1];
+          if (targetView) {
+            e.preventDefault();
+            useTrackerStore.getState().setView(targetView);
+            return;
+          }
+        }
+      }
+      if (!typing && !mod && e.key === '?') {
+        if (!modalOpen || shortcutsOpen) {
+          e.preventDefault();
+          setShortcutsOpen((v) => !v);
+          return;
+        }
       }
       if (typing || modalOpen || mod) return;
 
@@ -212,7 +242,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [modalOpen]);
+  }, [modalOpen, shortcutsOpen]);
 
   return (
     <div
@@ -234,14 +264,36 @@ export default function App() {
         if (modalOpen || view === 'analytics') return;
         if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
           e.preventDefault();
+          const allFiles = Array.from(e.dataTransfer.files);
+          const opticPlanFiles = allFiles.filter(
+            (f) => isOpticPlanJsonFileName(f.name) || f.type === 'application/json',
+          );
+          if (opticPlanFiles.length > 0) {
+            void (async () => {
+              for (const f of opticPlanFiles) {
+                await importOpticPlanTextAction(await f.text());
+              }
+            })();
+            return;
+          }
           promptAndImportFiles(e.dataTransfer.files);
         }
       }}
     >
-      <TopBar onOpenElvis={() => setElvisOpen(true)} onEditIdentity={() => setIdentityOpen(true)} />
+      <TopBar
+        onOpenElvis={() => setElvisOpen(true)}
+        onEditIdentity={() => setIdentityOpen(true)}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
+      />
       <main className="app-main">
         <div className="app-view">
-          {view === 'overview' && <Overview onImport={() => importRef.current?.click()} />}
+          {view === 'overview' && (
+            <Overview
+              onImport={() => importRef.current?.click()}
+              onImportOpticPlan={() => void importOpticPlanFileAction()}
+              onOpenElvis={() => setElvisOpen(true)}
+            />
+          )}
           {view === 'shots' && <ContactSheet />}
           {view === 'layout' && <LayoutView />}
           {view === 'sheet' && <TrackerSheet />}
@@ -252,7 +304,7 @@ export default function App() {
 
       {globalDragOver && (
         <div className="drop-veil global-drop-veil no-print">
-          Drop photos to add shots &amp; choose property…
+          Drop photos to add shots, or drop an OpticPlan layout (.json) to import…
         </div>
       )}
 
@@ -272,6 +324,7 @@ export default function App() {
 
       {elvisOpen && <ElvisPanel onClose={() => setElvisOpen(false)} />}
       {identityOpen && <IdentityDialog required={!getIdentity()} onDone={() => setIdentityOpen(false)} />}
+      {shortcutsOpen && <ShortcutHelp onClose={() => setShortcutsOpen(false)} />}
       {propertiesOpen && <PropertiesDialog onClose={closeProperties} />}
       {compareOpen && <CompareModal />}
       {qcMarkupTarget && <QcMarkupModal />}

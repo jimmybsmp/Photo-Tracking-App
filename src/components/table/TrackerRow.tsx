@@ -27,7 +27,7 @@ import {
 import { ROW_DRAG_TYPE } from '@/components/grid/PhotoTile';
 import { MilestoneBadge } from '@/components/ui/StageTrack';
 import { OfficeRejectDetailPanel, QcRejectDetailPanel } from '@/components/ui/RejectDetails';
-import { useIdentity, useProperties, useRetouchers } from '@/components/ui/hooks';
+import { useProperties } from '@/components/ui/hooks';
 import { useFileImport } from '@/components/grid/useFileImport';
 import { toast } from '@/lib/toast';
 
@@ -54,11 +54,23 @@ interface TrackerRowProps {
 }
 
 const STAGE_PILL_SHORT: Record<PipelineStage, string> = {
-  retouched: '1 Ret',
-  qc: '2 QC OK',
-  assembled: '3 Asm',
-  submitted: '4 Sub',
-  approved: '5 App',
+  retouched: 'Ret',
+  qc: 'QC',
+  assembled: 'Asm',
+  submitted: 'Sub',
+  approved: 'App',
+};
+
+const SHOT_TYPE_CYCLE: Record<ShotType, ShotType> = {
+  unassigned: 'closeup',
+  closeup: 'longshot',
+  longshot: 'unassigned',
+};
+
+const SHOT_TYPE_LABEL: Record<ShotType, string> = {
+  unassigned: '—',
+  closeup: 'CU',
+  longshot: 'LS',
 };
 
 function TrackerRowImpl({
@@ -81,10 +93,7 @@ function TrackerRowImpl({
   const reorderRow = useTrackerStore((s) => s.reorderRow);
   const openRow = useTrackerStore((s) => s.openRow);
   const properties = useProperties();
-  const identity = useIdentity();
-  const retouchers = useRetouchers();
-  const { importInto, duplicateAndPickPhoto } = useFileImport();
-  const myStaffName = identity?.role === 'staff' ? identity.name.trim() : '';
+  const { importInto } = useFileImport();
 
   if (!row) return null;
   const stages = applicableStages(row);
@@ -255,72 +264,57 @@ function TrackerRowImpl({
         )}
       </td>
 
-      {/* Description (What the shot is) + Shot Type */}
+      {/* Description + Inline Shot Type Pill */}
       <td className="notes-cell">
-        <div className="notes-cell-inner">
-          <textarea
-            className="cell cell-notes"
-            rows={roleVariant === 'alt' ? 1 : 2}
+        <div className="notes-cell-inline">
+          <input
+            className="cell cell-notes-inline"
             value={row.notes}
-            placeholder="What the shot is…"
+            placeholder="Description…"
             onChange={(e) => text('notes', e.target.value)}
           />
-          <div className="notes-cell-meta">
-            <select
-              className="cell cell-select-compact"
-              value={row.shotType}
-              onChange={(e) => setField(rowId, 'shotType', e.target.value as ShotType)}
-              title="Shot type (Close-up or Longshot)"
-            >
-              <option value="unassigned">Type: —</option>
-              <option value="closeup">Close-up (CU)</option>
-              <option value="longshot">Longshot (LS)</option>
-            </select>
-          </div>
+          <button
+            type="button"
+            className={`shot-type-chip ${row.shotType !== 'unassigned' ? `is-${row.shotType}` : ''}`}
+            onClick={() => setField(rowId, 'shotType', SHOT_TYPE_CYCLE[row.shotType])}
+            title={`Shot type: ${row.shotType === 'closeup' ? 'Close-up' : row.shotType === 'longshot' ? 'Longshot' : 'Unassigned'} (click to cycle)`}
+          >
+            {SHOT_TYPE_LABEL[row.shotType]}
+          </button>
         </div>
       </td>
 
-      {/* Role (Select vs Alt) + 1-click Swap with Select */}
+      {/* Role (Select vs Alt) + hover Swap */}
       <td className="select-col">
         {perSide(({ id: side, short }) => {
           const isMain = trackOf(row, side).selectType === 'main';
           return (
-            <div className="role-cell-stack">
-              <div className="role-cell-line">
-                {!focusedProp && live.length > 1 && <span className="track-label">{short}</span>}
-                <button
-                  type="button"
-                  className={`select-cell-btn ${isMain ? 'select-cell-main' : 'select-cell-alt'}`}
-                  title={isMain ? 'Main Select — click to switch to Alt' : 'Alt Shot — click to promote to Main Select'}
-                  onClick={() => setField(rowId, trackPath(side, 'selectType'), isMain ? 'alt' : 'main')}
-                >
-                  {isMain ? 'SELECT' : 'ALT'}
-                </button>
-              </div>
+            <div className="role-cell-line">
+              {!focusedProp && live.length > 1 && <span className="track-label">{short}</span>}
+              <button
+                type="button"
+                className={`select-cell-btn ${isMain ? 'select-cell-main' : 'select-cell-alt'}`}
+                title={isMain ? 'Main Select — click to switch to Alt' : 'Alt Shot — click to promote to Main Select'}
+                onClick={() => setField(rowId, trackPath(side, 'selectType'), isMain ? 'alt' : 'main')}
+              >
+                {isMain ? 'SELECT' : 'ALT'}
+              </button>
               {focusedProp && !isMain && connectedMainRow && (
                 <button
                   type="button"
-                  className="swap-select-link no-print"
+                  className="swap-select-link sheet-hover-action no-print"
                   onClick={() => handleSwapWithMain(side)}
                   title={`Promote this Alt to Main Select and demote ${connectedMainRow.shotNum || 'current Select'} to Alt`}
                 >
-                  Swap w/ Select
+                  ↑ Swap
                 </button>
               )}
-              <button
-                type="button"
-                className="swap-select-link no-print"
-                onClick={() => duplicateAndPickPhoto(rowId, side)}
-                title="Duplicate this shot's slide/spread, description, and shot type as an Alt and choose a photo"
-              >
-                + Duplicate as Alt
-              </button>
             </div>
           );
         })}
       </td>
 
-      {/* Position (Spread # / Slide #) + Quick Slot Linker */}
+      {/* Position (Spread # / Slide #) + hover Slot Linker */}
       <td className="pos-cell">
         {perSide((prop) => {
           const curPos = trackOf(row, prop.id).position;
@@ -330,12 +324,12 @@ function TrackerRowImpl({
               <input
                 className="cell cell-pos"
                 value={curPos}
-                placeholder={prop.positionLabel.replace(/\s*#$/, '')}
+                placeholder="—"
                 onChange={(e) => text(trackPath(prop.id, 'position'), e.target.value)}
               />
               {focusedProp && slotOptions.length > 0 && (
                 <select
-                  className="slot-link-select no-print"
+                  className="slot-link-select sheet-hover-action no-print"
                   value=""
                   title={`Link or move to an existing ${prop.positionLabel}`}
                   onChange={(e) => {
@@ -345,7 +339,7 @@ function TrackerRowImpl({
                     handlePickSlot(prop.id, targetPos, mode === 'alt');
                   }}
                 >
-                  <option value="">Link…</option>
+                  <option value="">▾</option>
                   <optgroup label={`Connect as Alt to existing ${prop.positionLabel.replace(/\s*#$/, '')}`}>
                     {slotOptions.map((opt) => (
                       <option key={`alt::${opt.position}`} value={`alt::${opt.position}`}>
@@ -367,7 +361,7 @@ function TrackerRowImpl({
         })}
       </td>
 
-      {/* Cross-Property Connections ("Also On") OR Runs In — Compact 2-Line Property Boxes */}
+      {/* Cross-Property Connections ("Also On") OR Runs In — Clean Single-Line Chips */}
       <td className="cross-prop-cell">
         {focusedProp ? (
           <div className="cross-prop-list">
@@ -378,7 +372,7 @@ function TrackerRowImpl({
                   <button
                     key={op.id}
                     type="button"
-                    className="cross-prop-add no-print"
+                    className="cross-prop-add sheet-hover-action no-print"
                     style={propertyStyle(op.color) as CSSProperties}
                     title={`Also add this shot to ${op.name}`}
                     onClick={() => setField(rowId, trackPath(op.id, 'on'), true)}
@@ -393,44 +387,29 @@ function TrackerRowImpl({
               return (
                 <div
                   key={op.id}
-                  className="cross-prop-pill cross-prop-pill-2line"
+                  className="cross-prop-pill cross-prop-pill-compact"
                   style={propertyStyle(op.color) as CSSProperties}
                 >
-                  <div className="cross-prop-line1">
-                    <button
-                      type="button"
-                      className="cross-prop-jump"
-                      title={`Connected to ${op.name} (${ot.position ? `${posPrefix} ${ot.position}` : 'No slot yet'}) — click to view on ${op.name} sheet`}
-                      onClick={() => onJumpToProperty?.(op.id, rowId)}
-                    >
-                      <span className="track-label">{op.short}</span>
-                      <span className={`cross-prop-role ${ot.selectType === 'main' ? 'is-main' : 'is-alt'}`}>
-                        {ot.selectType === 'main' ? 'SEL' : 'ALT'}
-                      </span>
-                      <span
-                        className="milestone-sq-inline"
-                        style={{ '--ms-color': om.color } as CSSProperties}
-                        title={`${op.name} status: ${om.label}`}
-                      />
-                    </button>
-                    <button
-                      type="button"
-                      className="cross-prop-remove no-print"
-                      title={`Take out of ${op.name}`}
-                      onClick={() => setField(rowId, trackPath(op.id, 'on'), false)}
-                    >
-                      ×
-                    </button>
-                  </div>
                   <button
                     type="button"
-                    className="cross-prop-line2"
-                    title={`Jump to ${op.name} (${ot.position ? `${posPrefix} ${ot.position}` : 'Unplaced'})`}
+                    className="cross-prop-jump"
+                    title={`${op.name} (${ot.selectType === 'main' ? 'Select' : 'Alt'} · ${ot.position ? `${posPrefix} ${ot.position}` : 'Unplaced'} · ${om.label}) — click to jump`}
                     onClick={() => onJumpToProperty?.(op.id, rowId)}
                   >
-                    <span className="cross-prop-pos">
-                      {ot.position ? `${posPrefix} ${ot.position}` : 'Unplaced'}
-                    </span>
+                    <span
+                      className="milestone-sq-inline"
+                      style={{ '--ms-color': om.color } as CSSProperties}
+                    />
+                    <span className="track-label">{op.short}</span>
+                    {ot.position && <span className="cross-prop-pos">#{ot.position}</span>}
+                  </button>
+                  <button
+                    type="button"
+                    className="cross-prop-remove sheet-hover-action no-print"
+                    title={`Take out of ${op.name}`}
+                    onClick={() => setField(rowId, trackPath(op.id, 'on'), false)}
+                  >
+                    ×
                   </button>
                 </div>
               );
@@ -444,7 +423,7 @@ function TrackerRowImpl({
                 <button
                   key={prop.id}
                   type="button"
-                  className={`track-label run-tag ${on ? 'run-tag-on' : 'run-tag-off no-print'}`}
+                  className={`track-label run-tag ${on ? 'run-tag-on' : 'run-tag-off sheet-hover-action no-print'}`}
                   style={propertyStyle(prop.color) as CSSProperties}
                   title={`${on ? 'Take out of' : 'Add to'} ${prop.name}`}
                   onClick={() => setField(rowId, trackPath(prop.id, 'on'), !on)}
@@ -457,52 +436,29 @@ function TrackerRowImpl({
         )}
       </td>
 
-      {/* Retoucher */}
+      {/* Retoucher (single clean input with native datalist autocomplete) */}
       <td className="retoucher-cell">
         {perSide(({ id: side, short }) => {
           const curRet = trackOf(row, side).retoucher;
           return (
             <div className="sheet-retoucher-wrap">
               {!focusedProp && live.length > 1 && <span className="track-label">{short}</span>}
-              <div className="sheet-retoucher-controls">
-                <input
-                  className="cell cell-retoucher"
-                  list="phototrack-retoucher-list"
-                  value={curRet}
-                  placeholder="Retoucher"
-                  onChange={(e) => text(trackPath(side, 'retoucher'), e.target.value)}
-                  onBlur={(e) => {
-                    if (e.target.value.trim()) useTrackerStore.getState().registerStaffMember(e.target.value.trim());
-                  }}
-                />
-                {retouchers.length > 0 && (
-                  <select
-                    className="sheet-retoucher-picker no-print"
-                    value=""
-                    title="Pick retoucher from production staff"
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      if (!val) return;
-                      setField(rowId, trackPath(side, 'retoucher'), val === '__clear__' ? '' : val);
-                    }}
-                  >
-                    <option value="">▾</option>
-                    {myStaffName && <option value={myStaffName}>Me ({myStaffName})</option>}
-                    {retouchers.map((name) => (
-                      <option key={name} value={name}>
-                        {name}
-                      </option>
-                    ))}
-                    {curRet.trim() && <option value="__clear__">— Clear —</option>}
-                  </select>
-                )}
-              </div>
+              <input
+                className="cell cell-retoucher"
+                list="phototrack-retoucher-list"
+                value={curRet}
+                placeholder="—"
+                onChange={(e) => text(trackPath(side, 'retoucher'), e.target.value)}
+                onBlur={(e) => {
+                  if (e.target.value.trim()) useTrackerStore.getState().registerStaffMember(e.target.value.trim());
+                }}
+              />
             </div>
           );
         })}
       </td>
 
-      {/* Color-Coded Current Step Badge + Streamlined Pipeline Strip (with 2-Step QC OK / QC Reject) */}
+      {/* Aligned Current Step Badge + Clean Pipeline Strip */}
       <td className="pipeline-strip-cell">
         {perSide(({ id: side, short, name }) => {
           const milestone = currentMilestone(row, side);
@@ -511,7 +467,9 @@ function TrackerRowImpl({
             <div className="pipeline-track-stack">
               <div className="pipeline-row-wrap">
                 {!focusedProp && live.length > 1 && <span className="track-label">{short}</span>}
-                <MilestoneBadge row={row} side={side} />
+                <div className="pipeline-milestone-slot">
+                  <MilestoneBadge row={row} side={side} />
+                </div>
                 <div className="pipeline-strip" role="group" aria-label="Pipeline stages">
                   {PIPELINE_STAGES.map((stage) => {
                     const eligible = stages.includes(stage);
@@ -527,7 +485,7 @@ function TrackerRowImpl({
                       );
                     }
 
-                    // Split QC into 2 paired steps: QC OK vs QC Reject
+                    // Split QC into paired QC OK + quiet QC Reject toggle
                     if (stage === 'qc') {
                       const isQcOk = track.pipeline.qc && !track.qcReject;
                       const isQcReject = track.qcReject;
@@ -552,16 +510,15 @@ function TrackerRowImpl({
                             onClick={() => setQcDecision(rowId, side, isQcOk ? 'clear' : 'ok')}
                           >
                             <span className="stage-pill-box">{isQcOk ? '✓' : ''}</span>
-                            <span>2 QC OK</span>
+                            <span>QC</span>
                           </button>
                           <button
                             type="button"
-                            className={`stage-pill qc-pair-reject ${isQcReject ? 'qc-pair-reject-on' : ''}`}
-                            title={`${isQcReject ? 'Clear' : 'Mark'} QC Reject (write reject points & attach reference JPEG) — ${name}${rejWho ? ` (${rejWho})` : ''}`}
+                            className={`stage-pill qc-pair-reject ${isQcReject ? 'qc-pair-reject-on' : 'qc-pair-reject-quiet'}`}
+                            title={`${isQcReject ? 'Clear' : 'Mark'} QC Reject — ${name}${rejWho ? ` (${rejWho})` : ''}`}
                             onClick={() => setQcDecision(rowId, side, isQcReject ? 'clear' : 'reject')}
                           >
-                            <span className="stage-pill-box">{isQcReject ? '✕' : ''}</span>
-                            <span>QC Reject</span>
+                            <span>{isQcReject ? '✕ Rej' : '✕'}</span>
                           </button>
                         </div>
                       );
@@ -593,7 +550,7 @@ function TrackerRowImpl({
                   })}
                   <button
                     type="button"
-                    className="sheet-notify-exec-btn no-print"
+                    className="sheet-notify-exec-btn sheet-hover-action no-print"
                     onClick={() =>
                       useUiStore
                         .getState()
@@ -615,7 +572,7 @@ function TrackerRowImpl({
         })}
       </td>
 
-      {/* Office Reject Only + Office Reject Notes */}
+      {/* Office Reject Only (quiet at rest, bold red when active) */}
       <td className="reject-col">
         {perSide(({ id: side, name }) => {
           const on = trackOf(row, side).officeReject;
@@ -624,11 +581,11 @@ function TrackerRowImpl({
             <div className="office-reject-stack">
               <button
                 type="button"
-                className={`reject-cell ${on ? 'reject-cell-on' : ''}`}
+                className={`reject-cell ${on ? 'reject-cell-on' : 'reject-cell-quiet'}`}
                 title={`${on ? 'Clear' : 'Mark'} ${REJECT_LABELS.officeReject} — ${name}${who ? ` · ${who}` : ''}`}
                 onClick={() => setField(rowId, trackPath(side, 'officeReject'), !on)}
               >
-                {on ? 'OFFICE REJECT' : 'Office Reject'}
+                {on ? 'REJECT' : '—'}
               </button>
               <OfficeRejectDetailPanel row={row} side={side} variant="sheet" />
             </div>

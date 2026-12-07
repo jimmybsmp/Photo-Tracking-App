@@ -465,8 +465,8 @@ export function TrackerSheet() {
       </div>
 
       {/* Interactive Stage Progress Color Legend Bar */}
-      <div className="milestone-legend-bar no-print" role="toolbar" aria-label="Filter by progress step color">
-        <span className="milestone-legend-label">Progress Step Color:</span>
+      <div className="milestone-legend-bar no-print" role="toolbar" aria-label="Filter by progress step">
+        <span className="milestone-legend-label">Status:</span>
         <button
           type="button"
           className={`milestone-filter-chip ${milestoneFilter === 'all' ? 'active' : ''}`}
@@ -511,15 +511,15 @@ export function TrackerSheet() {
             <div className="sheet-header-main">
               <div className="sheet-title-row">
                 <h1>
-                  {focusedProp ? `${focusedProp.name} — Production Sheet` : 'Photo Production Tracker'}
+                  {focusedProp ? focusedProp.name : 'Production Sheet'}
                 </h1>
                 {stats.openConcerns > 0 && (
-                  <div className="sheet-summary-concerns">{stats.openConcerns} open concern(s)</div>
+                  <div className="sheet-summary-concerns">{stats.openConcerns} concern{stats.openConcerns === 1 ? '' : 's'}</div>
                 )}
               </div>
               <div className="sheet-header-fields">
                 <label className="sheet-header-field">
-                  <span>Event / Shoot</span>
+                  <span>Shoot</span>
                   <input
                     value={header.event}
                     placeholder="Title / client"
@@ -538,7 +538,7 @@ export function TrackerSheet() {
                   <span>Date</span>
                   <input
                     value={header.date}
-                    placeholder="Date / time"
+                    placeholder="Date"
                     onChange={(e) => setHeader({ date: e.target.value })}
                   />
                 </label>
@@ -552,24 +552,24 @@ export function TrackerSheet() {
                   <div key={prop.id} className="sheet-summary-side">
                     <div className="sheet-summary-top">
                       <strong>{prop.name}</strong>
-                      <span>
-                        {s.complete}/{s.shots} complete ({pct(s.complete, s.shots)}%)
+                      <span className="sheet-summary-pct">
+                        {s.complete}/{s.shots} ({pct(s.complete, s.shots)}%)
                       </span>
                       <span className="sheet-summary-roles">
-                        {s.mains} select{s.mains === 1 ? '' : 's'} · {s.alts} alt{s.alts === 1 ? '' : 's'}
+                        {s.mains} sel · {s.alts} alt
                       </span>
-                      {s.rejected > 0 && <span className="reject-text">{s.rejected} on reject</span>}
-                    </div>
-                    <div className="sheet-summary-stages">
-                      {PIPELINE_STAGES.map((stage) => (
-                        <span key={stage} className="sheet-stage-stat">
-                          <span
-                            className="milestone-sq-inline"
-                            style={{ '--ms-color': MILESTONE_META[stage].color } as CSSProperties}
-                          />
-                          {STAGE_LABELS[stage]} <b>{s.stages[stage].done}/{s.stages[stage].eligible}</b>
-                        </span>
-                      ))}
+                      {s.rejected > 0 && <span className="reject-text">{s.rejected} reject</span>}
+                      <span className="sheet-summary-stages">
+                        {PIPELINE_STAGES.map((stage) => (
+                          <span key={stage} className="sheet-stage-stat">
+                            <span
+                              className="milestone-sq-inline"
+                              style={{ '--ms-color': MILESTONE_META[stage].color } as CSSProperties}
+                            />
+                            {STAGE_LABELS[stage]} <b>{s.stages[stage].done}/{s.stages[stage].eligible}</b>
+                          </span>
+                        ))}
+                      </span>
                     </div>
                   </div>
                 );
@@ -591,21 +591,21 @@ export function TrackerSheet() {
                 >
                   Shot #{arrow('shotNum')}
                 </th>
-                <th className="col-notes">Description &amp; Type</th>
-                <th className="col-select">Role (Select / Alt)</th>
+                <th className="col-notes">Description</th>
+                <th className="col-select">Role</th>
                 <th className="col-pos sortable" onClick={by('position')}>
                   {posLabelSingular} #{arrow('position')}
                 </th>
                 <th className="col-cross-prop">
-                  {focusedProp ? 'Also On (Cross-Property)' : 'Runs in'}
+                  {focusedProp ? 'Also On' : 'Runs in'}
                 </th>
                 <th className="col-retoucher sortable" onClick={by('retoucher')}>
                   Retoucher{arrow('retoucher')}
                 </th>
                 <th className="col-pipeline">
-                  Current Step &amp; Pipeline (1 Ret → 2 QC OK / Reject → 5 App)
+                  Status &amp; Pipeline
                 </th>
-                <th className="col-reject reject-head">Office Reject</th>
+                <th className="col-reject reject-head">Office</th>
                 <th className="col-open no-print" />
               </tr>
             </thead>
