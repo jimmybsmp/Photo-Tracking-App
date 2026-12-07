@@ -1,0 +1,8 @@
+{
+  "name": "PhotoTrack",
+  "description": "Photo production tracker — the shot list from capture to approval, one grid per production.",
+  "prompt": "Photo production tracker — the shot list from capture to approval, one grid per production.",
+  "capabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

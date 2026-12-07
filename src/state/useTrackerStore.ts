@@ -10,6 +10,7 @@ import {
   LONGSHOT_EXEMPT_STAGES,
   emptyDocument,
   makeRow,
+  mergeStaffRoster,
   pruneUnusedAssets,
   stagePath,
   touchRowField,
@@ -17,8 +18,14 @@ import {
   trackPath,
   type AssetMeta,
   type CommentKind,
+  type FieldStamp,
   type PipelineStage,
   type PropertyDef,
+  type QcMarkupItem,
+  type QcStroke,
+  type RejectRoundEntry,
+  type ReviewNotification,
+  type ReviewNotificationKind,
   type RowFieldPath,
   type ShotComment,
   type ShotRow,
@@ -43,7 +50,7 @@ import {
  * hidden, not reset, and come back intact if the shot type changes back.
  */
 
-export type ViewMode = 'overview' | 'shots' | 'layout' | 'sheet';
+export type ViewMode = 'overview' | 'shots' | 'layout' | 'sheet' | 'analytics';
 /** A batch change aims at one property, or at every property each shot runs in. */
 export type SideTarget = Side | 'active';
 
@@ -53,16 +60,27 @@ export interface LastEdit {
   at: number;
 }
 
+export interface AddRowOptions {
+  propIds?: Side[];
+  selectType?: 'main' | 'alt';
+  position?: string;
+  notes?: string;
+  shotType?: ShotRow['shotType'];
+  afterRowId?: string | null;
+}
+
 interface UiState {
   view: ViewMode;
   filters: Filters;
   selectedRowIds: string[];
+  /** Rows created or whose property assignment changed in the current view/filter session, kept visible until the user switches tabs or filters. */
+  pinnedRowIds: string[];
   /** Row open in the inspector. */
   activeRowId: string | null;
   gridZoom: number;
   currentPath: string | null;
   savedRevision: number;
-  lastEdit: LastEdit | null;
+  lastEdit: null | LastEdit;
 }
 
 interface TrackerStore extends UiState {
@@ -84,22 +102,86 @@ interface TrackerStore extends UiState {
   /** Share this project through a file in Elvis (a path), or stop ('' ). */
   setElvisFile: (path: string) => void;
 
-  addRow: () => string;
-  addRowsFromAssets: (assets: AssetMeta[]) => string[];
+  addRow: (options?: AddRowOptions) => string;
+  /** Duplicate an existing shot's slot/position, description, and shotType as an Alt in the target property. */
+  duplicateRowAsAlt: (sourceRowId: string, targetPropId?: Side) => string | null;
+  addRowsFromAssets: (assets: AssetMeta[], options?: AddRowOptions) => string[];
+  clearPinnedRows: () => void;
   deleteRows: (rowIds: string[]) => void;
   reorderRow: (rowId: string, beforeRowId: string | null) => void;
+  /** Move a row left (-1) or right (+1) relative to a list of sibling rowIds (e.g. Alts in a Layout slot). */
+  moveRowAmongSiblings: (rowId: string, siblingIds: string[], delta: -1 | 1) => void;
+  /** Ensure a production staff member's name is in the shared project staffRoster. */
+  registerStaffMember: (name: string) => void;
   assignImage: (rowId: string, asset: AssetMeta) => void;
+  /** Attach or remove a QC reject reference JPEG on a specific property track. */
+  assignQcRejectRef: (rowId: string, side: Side, asset: AssetMeta | null) => void;
 
   /** Any single field. `typing` folds consecutive keystrokes into one undo step. */
   setField: (rowId: string, path: RowFieldPath, value: unknown, options?: { typing?: boolean }) => void;
   setStage: (rowId: string, side: Side, stage: PipelineStage, done: boolean) => void;
   toggleStage: (rowId: string, side: Side, stage: PipelineStage) => void;
+  /** Set QC outcome on a property track: 'ok' (QC OK), 'reject' (QC Reject), or 'clear'. */
+  setQcDecision: (rowId: string, side: Side, decision: 'ok' | 'reject' | 'clear') => void;
+
+  /** Add a numbered QC drawing/pin linked to a reject checklist note; returns the new item id. */
+  addQcMarkupItem: (
+    rowId: string,
+    side: Side,
+    input: { note?: string; strokes: QcStroke[]; anchor: [number, number]; scale?: number },
+  ) => string;
+  /** Append an additional drawing stroke (arrow/circle/pen) to an existing numbered QC point. */
+  addStrokeToQcMarkupItem: (rowId: string, side: Side, itemId: string, stroke: QcStroke) => void;
+  /** Replace all strokes and anchor on an existing numbered QC point (when redrawing a mark). */
+  replaceQcMarkupItemStrokes: (
+    rowId: string,
+    side: Side,
+    itemId: string,
+    strokes: QcStroke[],
+    anchor: [number, number],
+  ) => void;
+  /** Move, resize, re-style, or rescale a numbered QC markup item (supports coalesced undo while dragging). */
+  updateQcMarkupItemGeometry: (
+    rowId: string,
+    side: Side,
+    itemId: string,
+    patch: { strokes?: QcStroke[]; anchor?: [number, number]; scale?: number },
+    options?: { dragging?: boolean },
+  ) => void;
+  /** Apply a line width and/or point badge scale across all QC markup items on this property track. */
+  applyQcMarkupStyleToAll: (
+    rowId: string,
+    side: Side,
+    patch: { width?: number; scale?: number },
+  ) => void;
+  /** Update the written note on a numbered QC markup item. */
+  updateQcMarkupNote: (rowId: string, side: Side, itemId: string, note: string) => void;
+  /** Remove a numbered QC markup item and renumber the remaining items sequentially. */
+  deleteQcMarkupItem: (rowId: string, side: Side, itemId: string) => void;
+  /** Retoucher check-off: toggle or set `fixed` on a numbered QC reject item. */
+  toggleQcMarkupFixed: (rowId: string, side: Side, itemId: string, fixed?: boolean) => void;
+  /** Mark all reject notes fixed & new file uploaded for physical print Re-QC. */
+  setQcReadyForRecheck: (rowId: string, side: Side, ready: boolean) => void;
 
   addComment: (rowId: string, input: { kind: CommentKind; text: string; side: Side | null; replyTo?: string | null }) => void;
   setCommentResolved: (rowId: string, commentId: string, resolved: boolean) => void;
 
+  /** Send a review notification to the Executive council (returns notification id). */
+  sendNotification: (input: {
+    rowId: string;
+    side: Side;
+    kind: ReviewNotificationKind;
+    title?: string;
+    message?: string;
+  }) => string;
+  /** Mark a review notification as acknowledged/reviewed (or unacknowledged). */
+  acknowledgeNotification: (id: string, acknowledged?: boolean) => void;
+  /** Mark all unacknowledged review notifications as acknowledged. */
+  acknowledgeAllNotifications: () => void;
+
   batchSetStage: (rowIds: string[], side: SideTarget, stage: PipelineStage, done: boolean) => void;
   batchSetRetoucher: (rowIds: string[], side: SideTarget, retoucher: string) => void;
+  batchSetSelectType: (rowIds: string[], side: SideTarget, selectType: 'main' | 'alt') => void;
   batchSetField: (rowIds: string[], path: RowFieldPath, value: unknown) => void;
   /** Put shots in a property, or take them out — their track in it is kept either way. */
   batchSetOn: (rowIds: string[], side: Side, on: boolean) => void;
@@ -111,6 +193,10 @@ interface TrackerStore extends UiState {
   moveProperty: (id: Side, step: -1 | 1) => void;
   /** Hide a property, or bring it back. Nothing in it is deleted. */
   setPropertyArchived: (id: Side, archived: boolean) => void;
+
+  /** Add or remove custom team rules in the Pre-QC Retoucher Watchlist. */
+  addWatchlistRule: (rule: string) => void;
+  removeWatchlistRule: (rule: string) => void;
 
   setFilters: (patch: Partial<Filters>) => void;
   resetFilters: () => void;
@@ -131,6 +217,65 @@ const sidesOf = (row: ShotRow, target: SideTarget, properties: PropertyDef[]): S
   target === 'active' ? activeSides(row, properties) : [target];
 
 const uniqueEdit = (): LastEdit => ({ key: newId(), at: Date.now() });
+
+/** Format the current QC or Office reject notes on a track for a RejectRoundEntry. */
+function summarizeRejectNotes(row: ShotRow, side: Side, kind: 'qc' | 'office'): { notes: string; itemCount: number } {
+  const t = trackOf(row, side);
+  if (kind === 'office') {
+    return { notes: t.officeRejectNotes.trim(), itemCount: 0 };
+  }
+  const parts: string[] = [];
+  if (t.qcRejectNotes.trim()) parts.push(t.qcRejectNotes.trim());
+  for (const item of t.qcMarkupItems) {
+    if (item.note.trim()) parts.push(`#${item.number}: ${item.note.trim()}`);
+  }
+  return { notes: parts.join(' · '), itemCount: t.qcMarkupItems.length };
+}
+
+/**
+ * Append a new RejectRoundEntry when a shot enters a new rejection round,
+ * or update the latest round entry of the same kind while notes/markup items
+ * are being added within that active rejection cycle.
+ */
+function syncRejectRoundOnTrack(
+  row: ShotRow,
+  side: Side,
+  kind: 'qc' | 'office',
+  stamp: FieldStamp,
+  forceNewRound: boolean,
+): ShotRow {
+  const t = trackOf(row, side);
+  const { notes, itemCount } = summarizeRejectNotes(row, side, kind);
+  const existing = [...t.rejectHistory];
+  const by = stamp.u || getIdentity()?.name?.trim() || '';
+  const retoucher = t.retoucher.trim();
+
+  if (!forceNewRound) {
+    for (let i = existing.length - 1; i >= 0; i--) {
+      if (existing[i].kind === kind) {
+        existing[i] = {
+          ...existing[i],
+          notes: notes || existing[i].notes,
+          itemCount: kind === 'qc' ? itemCount : existing[i].itemCount,
+          retoucher: retoucher || existing[i].retoucher,
+          by: existing[i].by || by,
+        };
+        return touchRowField(row, trackPath(side, 'rejectHistory'), existing, stamp);
+      }
+    }
+  }
+
+  const entry: RejectRoundEntry = {
+    id: newId(),
+    at: stamp.t,
+    kind,
+    by,
+    retoucher,
+    notes,
+    itemCount,
+  };
+  return touchRowField(row, trackPath(side, 'rejectHistory'), [...existing, entry], stamp);
+}
 
 export const useTrackerStore = create<TrackerStore>((set, get) => {
   /** Apply a change to one row as one stamped edit. */
@@ -160,12 +305,90 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
       return changed ? { doc: { ...s.doc, rows }, revision: s.revision + 1, lastEdit: uniqueEdit() } : s;
     });
 
+  /** Build or update a review notification for (rowId, side, kind) inside a doc snapshot. */
+  const upsertNotificationInDoc = (
+    doc: TrackerDocument,
+    row: ShotRow,
+    input: { side: Side; kind: ReviewNotificationKind; title?: string; message?: string },
+  ): { notifications: Record<string, ReviewNotification>; id: string } => {
+    const identity = getIdentity();
+    const t = trackOf(row, input.side);
+    const sender = identity?.name?.trim() || t.retoucher.trim() || 'Production staff';
+    const senderDevice = getDeviceId();
+    const shotLabel = row.shotNum || row.elvisName || 'Untitled shot';
+    const propName = doc.properties[input.side]?.name ?? input.side.toUpperCase();
+    const slotInfo = t.position ? ` · ${doc.properties[input.side]?.positionLabel || 'Pos'} ${t.position}` : '';
+
+    const defaultTitle =
+      input.kind === 'fix-ready'
+        ? `Fix finished on Shot ${shotLabel} (${propName}${slotInfo}) — Ready for Review`
+        : input.kind === 'submitted'
+          ? `Shot ${shotLabel} (${propName}${slotInfo}) submitted for Executive approval`
+          : `Shot ${shotLabel} (${propName}${slotInfo}) finished — Ready for Review`;
+
+    const defaultMsg =
+      input.kind === 'fix-ready'
+        ? t.qcMarkupItems.length > 0
+          ? `All ${t.qcMarkupItems.length} QC markup point${t.qcMarkupItems.length === 1 ? '' : 's'} fixed${t.qcRejectNotes ? ` · "${t.qcRejectNotes}"` : ''}.`
+          : t.qcRejectNotes || t.officeRejectNotes || row.notes || 'Fixes completed and ready for review.'
+        : row.notes || `${t.selectType === 'main' ? 'Main Select' : 'Alt Shot'} ready for review.`;
+
+    const existingEntry = Object.values(doc.notifications ?? {}).find(
+      (n) => n.rowId === row.id && n.side === input.side && n.kind === input.kind && !n.acknowledged,
+    );
+    const id = existingEntry?.id ?? newId();
+    const now = Date.now();
+    const notif: ReviewNotification = {
+      id,
+      rowId: row.id,
+      side: input.side,
+      kind: input.kind,
+      title: (input.title ?? '').trim() || defaultTitle,
+      message: (input.message ?? '').trim() || defaultMsg,
+      sender,
+      senderDevice,
+      at: now,
+      acknowledged: false,
+      acknowledgedBy: '',
+      acknowledgedAt: existingEntry?.acknowledgedAt ?? 0,
+      acknowledgedDevice: existingEntry?.acknowledgedDevice ?? '',
+    };
+    return {
+      notifications: { ...(doc.notifications ?? {}), [id]: notif },
+      id,
+    };
+  };
+
+  /** Acknowledge open notifications matching a predicate inside a doc snapshot. */
+  const ackNotificationsWhere = (
+    notifications: Record<string, ReviewNotification>,
+    predicate: (n: ReviewNotification) => boolean,
+  ): Record<string, ReviewNotification> => {
+    const who = getIdentity()?.name?.trim() || 'Executive';
+    const dev = getDeviceId();
+    const now = Date.now();
+    let next: Record<string, ReviewNotification> | null = null;
+    for (const [id, n] of Object.entries(notifications ?? {})) {
+      if (n.acknowledged || !predicate(n)) continue;
+      next = next ?? { ...notifications };
+      next[id] = {
+        ...n,
+        acknowledged: true,
+        acknowledgedBy: who,
+        acknowledgedAt: now,
+        acknowledgedDevice: dev,
+      };
+    }
+    return next ?? notifications;
+  };
+
   return {
     doc: emptyDocument(),
     revision: 0,
     view: 'overview',
     filters: { ...defaultFilters },
     selectedRowIds: [],
+    pinnedRowIds: [],
     activeRowId: null,
     gridZoom: 1,
     currentPath: null,
@@ -183,6 +406,7 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         savedRevision: options.dirty ? s.savedRevision : s.revision + 1,
         currentPath: path,
         selectedRowIds: [],
+        pinnedRowIds: [],
         activeRowId: null,
         lastEdit: null,
       }));
@@ -199,6 +423,7 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         revision: s.revision + 1,
         lastEdit: uniqueEdit(),
         selectedRowIds: s.selectedRowIds.filter((id) => doc.rows[id]),
+        pinnedRowIds: s.pinnedRowIds.filter((id) => doc.rows[id]),
         activeRowId: s.activeRowId && doc.rows[s.activeRowId] ? s.activeRowId : null,
       })),
 
@@ -214,18 +439,106 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         s.doc.elvisFile === path ? s : { doc: { ...s.doc, elvisFile: path }, revision: s.revision + 1, lastEdit: uniqueEdit() },
       ),
 
-    addRow: () => {
-      const row = makeRow();
-      set((s) => ({
-        doc: { ...s.doc, rows: { ...s.doc.rows, [row.id]: row }, rowIds: [...s.doc.rowIds, row.id] },
-        revision: s.revision + 1,
-        lastEdit: uniqueEdit(),
-      }));
+    addRow: (options) => {
+      let row = makeRow();
+      const stamp = stampNow();
+      if (options?.notes) {
+        row = touchRowField(row, 'notes', options.notes, stamp);
+      }
+      if (options?.shotType && options.shotType !== 'unassigned') {
+        row = touchRowField(row, 'shotType', options.shotType, stamp);
+      }
+      if (options?.propIds?.length) {
+        for (const side of options.propIds) {
+          if (!side) continue;
+          row = touchRowField(row, trackPath(side, 'on'), true, stamp);
+          if (options.selectType) {
+            row = touchRowField(row, trackPath(side, 'selectType'), options.selectType, stamp);
+          }
+          if (options.position !== undefined && options.position !== '') {
+            row = touchRowField(row, trackPath(side, 'position'), options.position, stamp);
+          }
+        }
+      }
+      set((s) => {
+        const afterIdx = options?.afterRowId ? s.doc.rowIds.indexOf(options.afterRowId) : -1;
+        const rowIds =
+          afterIdx >= 0
+            ? [...s.doc.rowIds.slice(0, afterIdx + 1), row.id, ...s.doc.rowIds.slice(afterIdx + 1)]
+            : [...s.doc.rowIds, row.id];
+        return {
+          doc: { ...s.doc, rows: { ...s.doc.rows, [row.id]: row }, rowIds },
+          pinnedRowIds: s.pinnedRowIds.includes(row.id) ? s.pinnedRowIds : [...s.pinnedRowIds, row.id],
+          revision: s.revision + 1,
+          lastEdit: uniqueEdit(),
+        };
+      });
       return row.id;
     },
 
-    addRowsFromAssets: (assets) => {
+    duplicateRowAsAlt: (sourceRowId, targetPropId) => {
+      let createdId: string | null = null;
+      const stamp = stampNow();
+      set((s) => {
+        const source = s.doc.rows[sourceRowId];
+        if (!source) return s;
+        const props = propertyList(s.doc.properties);
+        const sourceSides = activeSides(source, props);
+        const sidesToCopy = new Set<Side>(sourceSides);
+        if (targetPropId) sidesToCopy.add(targetPropId);
+        if (sidesToCopy.size === 0 && props[0]) sidesToCopy.add(props[0].id);
+
+        let row = makeRow();
+        if (source.notes) {
+          row = touchRowField(row, 'notes', source.notes, stamp);
+        }
+        if (source.shotType !== 'unassigned') {
+          row = touchRowField(row, 'shotType', source.shotType, stamp);
+        }
+        for (const side of sidesToCopy) {
+          const srcTrack = trackOf(source, side);
+          row = touchRowField(row, trackPath(side, 'on'), true, stamp);
+          row = touchRowField(row, trackPath(side, 'selectType'), 'alt', stamp);
+          if (srcTrack.position) {
+            row = touchRowField(row, trackPath(side, 'position'), srcTrack.position, stamp);
+          }
+        }
+
+        // Insert right after the source row (or after the last sibling in the same slot on targetPropId)
+        let insertAfterId = sourceRowId;
+        const primarySide = targetPropId ?? [...sidesToCopy][0];
+        if (primarySide) {
+          const slotPos = trackOf(source, primarySide).position.trim().toLowerCase();
+          if (slotPos) {
+            for (const id of s.doc.rowIds) {
+              const r = s.doc.rows[id];
+              if (r?.tracks[primarySide]?.on && trackOf(r, primarySide).position.trim().toLowerCase() === slotPos) {
+                insertAfterId = id;
+              }
+            }
+          }
+        }
+        const afterIdx = s.doc.rowIds.indexOf(insertAfterId);
+        const rowIds =
+          afterIdx >= 0
+            ? [...s.doc.rowIds.slice(0, afterIdx + 1), row.id, ...s.doc.rowIds.slice(afterIdx + 1)]
+            : [...s.doc.rowIds, row.id];
+
+        createdId = row.id;
+        return {
+          doc: { ...s.doc, rows: { ...s.doc.rows, [row.id]: row }, rowIds },
+          pinnedRowIds: s.pinnedRowIds.includes(row.id) ? s.pinnedRowIds : [...s.pinnedRowIds, row.id],
+          activeRowId: row.id,
+          revision: s.revision + 1,
+          lastEdit: uniqueEdit(),
+        };
+      });
+      return createdId;
+    },
+
+    addRowsFromAssets: (assets, options) => {
       const ids: string[] = [];
+      const touchedExistingIds: string[] = [];
       const stamp = stampNow();
       set((s) => {
         const rows = { ...s.doc.rows };
@@ -234,28 +547,77 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
 
         // A hash already tracked by an existing row is "already imported" —
         // the usual accident is the same folder dropped twice.
-        const usedHashes = new Set<string>();
+        const hashToRowId = new Map<string, string>();
         for (const id of rowIds) {
           const h = rows[id]?.imageHash;
-          if (h) usedHashes.add(h);
+          if (h) hashToRowId.set(h, id);
         }
 
         for (const asset of assets) {
           if (!newAssets[asset.hash]) newAssets[asset.hash] = asset;
-          if (usedHashes.has(asset.hash)) continue;
-          usedHashes.add(asset.hash);
+          const existingId = hashToRowId.get(asset.hash);
+          if (existingId) {
+            // If the user explicitly chose properties/position in the Import Prompt for a photo already in the project,
+            // ensure those properties are turned on for that existing shot so it appears in the chosen property!
+            if (options?.propIds?.length && rows[existingId]) {
+              let updated = rows[existingId];
+              for (const side of options.propIds) {
+                if (!side) continue;
+                updated = touchRowField(updated, trackPath(side, 'on'), true, stamp);
+                if (options.selectType) {
+                  updated = touchRowField(updated, trackPath(side, 'selectType'), options.selectType, stamp);
+                }
+                if (options.position) {
+                  updated = touchRowField(updated, trackPath(side, 'position'), options.position, stamp);
+                }
+              }
+              if (updated !== rows[existingId]) {
+                rows[existingId] = updated;
+                touchedExistingIds.push(existingId);
+              }
+            }
+            continue;
+          }
+          hashToRowId.set(asset.hash, 'pending');
 
           let row = touchRowField(makeRow(), 'imageHash', asset.hash, stamp);
           const guess = extractShotNumber(asset.fileName);
           if (guess) row = touchRowField(row, 'shotNum', guess, stamp);
+          if (options?.notes) {
+            row = touchRowField(row, 'notes', options.notes, stamp);
+          }
+          if (options?.shotType && options.shotType !== 'unassigned') {
+            row = touchRowField(row, 'shotType', options.shotType, stamp);
+          }
+          if (options?.propIds?.length) {
+            for (const side of options.propIds) {
+              if (!side) continue;
+              row = touchRowField(row, trackPath(side, 'on'), true, stamp);
+              if (options.selectType) {
+                row = touchRowField(row, trackPath(side, 'selectType'), options.selectType, stamp);
+              }
+              if (options.position) {
+                row = touchRowField(row, trackPath(side, 'position'), options.position, stamp);
+              }
+            }
+          }
           rows[row.id] = row;
           rowIds.push(row.id);
           ids.push(row.id);
+          hashToRowId.set(asset.hash, row.id);
         }
-        return { doc: { ...s.doc, rows, rowIds, assets: newAssets }, revision: s.revision + 1, lastEdit: uniqueEdit() };
+        const nextPinned = new Set([...s.pinnedRowIds, ...ids, ...touchedExistingIds]);
+        return {
+          doc: { ...s.doc, rows, rowIds, assets: newAssets },
+          pinnedRowIds: [...nextPinned],
+          revision: s.revision + 1,
+          lastEdit: uniqueEdit(),
+        };
       });
       return ids;
     },
+
+    clearPinnedRows: () => set({ pinnedRowIds: [] }),
 
     deleteRows: (rowIds) => {
       if (rowIds.length === 0) return;
@@ -268,12 +630,23 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
           deletedRowIds[id] = stamp;
         }
         const gone = new Set(rowIds);
-        const doc = pruneUnusedAssets({ ...s.doc, rows, rowIds: s.doc.rowIds.filter((id) => !gone.has(id)), deletedRowIds });
+        const notifications: Record<string, ReviewNotification> = {};
+        for (const [nid, n] of Object.entries(s.doc.notifications ?? {})) {
+          if (!gone.has(n.rowId)) notifications[nid] = n;
+        }
+        const doc = pruneUnusedAssets({
+          ...s.doc,
+          rows,
+          rowIds: s.doc.rowIds.filter((id) => !gone.has(id)),
+          deletedRowIds,
+          notifications,
+        });
         return {
           doc,
           revision: s.revision + 1,
           lastEdit: uniqueEdit(),
           selectedRowIds: s.selectedRowIds.filter((id) => !gone.has(id)),
+          pinnedRowIds: s.pinnedRowIds.filter((id) => !gone.has(id)),
           activeRowId: s.activeRowId && gone.has(s.activeRowId) ? null : s.activeRowId,
         };
       });
@@ -287,6 +660,32 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         const index = at < 0 ? without.length : at;
         const rowIds = [...without.slice(0, index), rowId, ...without.slice(index)];
         return { doc: { ...s.doc, rowIds }, revision: s.revision + 1, lastEdit: uniqueEdit() };
+      }),
+
+    moveRowAmongSiblings: (rowId, siblingIds, delta) =>
+      set((s) => {
+        const idx = siblingIds.indexOf(rowId);
+        if (idx < 0) return s;
+        const targetIdx = idx + delta;
+        if (targetIdx < 0 || targetIdx >= siblingIds.length) return s;
+        const targetSiblingId = siblingIds[targetIdx];
+        const without = s.doc.rowIds.filter((id) => id !== rowId);
+        const targetAt = without.indexOf(targetSiblingId);
+        if (targetAt < 0) return s;
+        const insertAt = delta < 0 ? targetAt : targetAt + 1;
+        const rowIds = [...without.slice(0, insertAt), rowId, ...without.slice(insertAt)];
+        return { doc: { ...s.doc, rowIds }, revision: s.revision + 1, lastEdit: uniqueEdit() };
+      }),
+
+    registerStaffMember: (name) =>
+      set((s) => {
+        const trimmed = name.trim();
+        if (!trimmed) return s;
+        const baseRoster = Array.isArray(s.doc.staffRoster) ? s.doc.staffRoster : [];
+        const exists = baseRoster.some((n) => n.toLowerCase() === trimmed.toLowerCase());
+        if (exists) return s;
+        const staffRoster = mergeStaffRoster(baseRoster, [trimmed]).roster;
+        return { doc: { ...s.doc, staffRoster }, revision: s.revision + 1 };
       }),
 
     assignImage: (rowId, asset) => {
@@ -308,23 +707,322 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
       });
     },
 
-    setField: (rowId, path, value, options = {}) =>
+    assignQcRejectRef: (rowId, side, asset) => {
+      const stamp = stampNow();
+      set((s) => {
+        const row = s.doc.rows[rowId];
+        if (!row) return s;
+        const assets =
+          asset && !s.doc.assets[asset.hash] ? { ...s.doc.assets, [asset.hash]: asset } : s.doc.assets;
+        let next = touchRowField(row, trackPath(side, 'qcRejectRefHash'), asset ? asset.hash : '', stamp);
+        if (asset && !trackOf(next, side).qcReject) {
+          next = touchRowField(next, trackPath(side, 'qcReject'), true, stamp);
+          if (trackOf(next, side).pipeline.qc) {
+            next = touchRowField(next, stagePath(side, 'qc'), false, stamp);
+          }
+        }
+        return {
+          doc: pruneUnusedAssets({ ...s.doc, assets, rows: { ...s.doc.rows, [rowId]: next } }),
+          revision: s.revision + 1,
+          lastEdit: uniqueEdit(),
+        };
+      });
+    },
+
+    setField: (rowId, path, value, options = {}) => {
       updateRow(
         rowId,
-        (row) => touchRowField(row, path, value, stampNow()),
+        (row) => {
+          const stamp = stampNow();
+          let next = touchRowField(row, path, value, stamp);
+          const dot = path.indexOf('.');
+          if (dot > 0) {
+            const side = path.slice(0, dot);
+            const field = path.slice(dot + 1);
+            const prevTrack = trackOf(row, side);
+            const nextTrack = trackOf(next, side);
+            if (field === 'qcReject' && nextTrack.qcReject && (!prevTrack.qcReject || prevTrack.qcReadyForRecheck)) {
+              next = syncRejectRoundOnTrack(next, side, 'qc', stamp, true);
+            } else if (field === 'officeReject' && nextTrack.officeReject && !prevTrack.officeReject) {
+              next = syncRejectRoundOnTrack(next, side, 'office', stamp, true);
+            } else if (field === 'qcRejectNotes' && nextTrack.qcReject && nextTrack.qcRejectNotes.trim()) {
+              next = syncRejectRoundOnTrack(next, side, 'qc', stamp, false);
+            } else if (field === 'officeRejectNotes' && nextTrack.officeReject && nextTrack.officeRejectNotes.trim()) {
+              next = syncRejectRoundOnTrack(next, side, 'office', stamp, false);
+            }
+          }
+          return next;
+        },
         options.typing ? { key: `type:${rowId}:${path}`, at: Date.now() } : uniqueEdit(),
-      ),
+      );
+      if (path.endsWith('.on')) {
+        set((s) =>
+          s.pinnedRowIds.includes(rowId) ? s : { pinnedRowIds: [...s.pinnedRowIds, rowId] },
+        );
+      }
+      if (!options.typing && path.endsWith('.retoucher') && typeof value === 'string' && value.trim()) {
+        get().registerStaffMember(value.trim());
+      }
+    },
 
     setStage: (rowId, side, stage, done) =>
-      updateRow(rowId, (row) => {
-        if (isExempt(row, stage) || trackOf(row, side).pipeline[stage] === done) return row;
-        return touchRowField(row, stagePath(side, stage), done, stampNow());
+      set((s) => {
+        const row = s.doc.rows[rowId];
+        if (!row || isExempt(row, stage) || trackOf(row, side).pipeline[stage] === done) return s;
+        const nextRow = touchRowField(row, stagePath(side, stage), done, stampNow());
+        let notifications = s.doc.notifications ?? {};
+        if (done && (stage === 'retouched' || stage === 'submitted')) {
+          notifications = upsertNotificationInDoc(s.doc, nextRow, {
+            side,
+            kind: stage === 'submitted' ? 'submitted' : 'shot-ready',
+          }).notifications;
+        } else if (done && stage === 'approved') {
+          notifications = ackNotificationsWhere(notifications, (n) => n.rowId === rowId && n.side === side);
+        }
+        return {
+          doc: { ...s.doc, rows: { ...s.doc.rows, [rowId]: nextRow }, notifications },
+          revision: s.revision + 1,
+          lastEdit: uniqueEdit(),
+        };
       }),
 
     toggleStage: (rowId, side, stage) => {
       const row = get().doc.rows[rowId];
       if (row) get().setStage(rowId, side, stage, !trackOf(row, side).pipeline[stage]);
     },
+
+    setQcDecision: (rowId, side, decision) =>
+      set((s) => {
+        const row = s.doc.rows[rowId];
+        if (!row) return s;
+        const stamp = stampNow();
+        const t = trackOf(row, side);
+        const wantOk = decision === 'ok';
+        const wantReject = decision === 'reject';
+        const isNewRejectRound = wantReject && (!t.qcReject || t.qcReadyForRecheck);
+        let next = row;
+        if (!t.on) {
+          next = touchRowField(next, trackPath(side, 'on'), true, stamp);
+        }
+        if (t.pipeline.qc !== wantOk) {
+          next = touchRowField(next, stagePath(side, 'qc'), wantOk, stamp);
+        }
+        if (t.qcReject !== wantReject) {
+          next = touchRowField(next, trackPath(side, 'qcReject'), wantReject, stamp);
+        }
+        if (t.qcReadyForRecheck) {
+          next = touchRowField(next, trackPath(side, 'qcReadyForRecheck'), false, stamp);
+        }
+        if (isNewRejectRound) {
+          next = syncRejectRoundOnTrack(next, side, 'qc', stamp, true);
+        }
+        if (next === row) return s;
+        let notifications = s.doc.notifications ?? {};
+        if (wantOk) {
+          notifications = ackNotificationsWhere(
+            notifications,
+            (n) => n.rowId === rowId && n.side === side && n.kind === 'fix-ready',
+          );
+        }
+        return {
+          doc: { ...s.doc, rows: { ...s.doc.rows, [rowId]: next }, notifications },
+          revision: s.revision + 1,
+          lastEdit: uniqueEdit(),
+        };
+      }),
+
+    addQcMarkupItem: (rowId, side, input) => {
+      const id = newId();
+      const stamp = stampNow();
+      const who = getIdentity()?.name ?? '';
+      updateRow(rowId, (row) => {
+        let next = row;
+        const t = trackOf(next, side);
+        const isNewRejectRound = !t.qcReject || t.qcReadyForRecheck;
+        if (!t.on) {
+          next = touchRowField(next, trackPath(side, 'on'), true, stamp);
+        }
+        if (!t.qcReject) {
+          next = touchRowField(next, trackPath(side, 'qcReject'), true, stamp);
+        }
+        if (t.pipeline.qc) {
+          next = touchRowField(next, stagePath(side, 'qc'), false, stamp);
+        }
+        if (t.qcReadyForRecheck) {
+          next = touchRowField(next, trackPath(side, 'qcReadyForRecheck'), false, stamp);
+        }
+        const existing = trackOf(next, side).qcMarkupItems;
+        const nextNum = existing.reduce((max, item) => Math.max(max, item.number), 0) + 1;
+        const newItem: QcMarkupItem = {
+          id,
+          number: nextNum,
+          note: (input.note ?? '').trim(),
+          strokes: input.strokes,
+          anchor: input.anchor,
+          ...(input.scale !== undefined ? { scale: input.scale } : {}),
+          fixed: false,
+          createdAt: stamp.t,
+          createdBy: who || undefined,
+        };
+        next = touchRowField(next, trackPath(side, 'qcMarkupItems'), [...existing, newItem], stamp);
+        return syncRejectRoundOnTrack(next, side, 'qc', stamp, isNewRejectRound);
+      });
+      return id;
+    },
+
+    addStrokeToQcMarkupItem: (rowId, side, itemId, stroke) =>
+      updateRow(rowId, (row) => {
+        const t = trackOf(row, side);
+        const idx = t.qcMarkupItems.findIndex((item) => item.id === itemId);
+        if (idx < 0) return row;
+        const stamp = stampNow();
+        const items = t.qcMarkupItems.map((item, i) =>
+          i === idx ? { ...item, strokes: [...item.strokes, stroke] } : item,
+        );
+        return touchRowField(row, trackPath(side, 'qcMarkupItems'), items, stamp);
+      }),
+
+    replaceQcMarkupItemStrokes: (rowId, side, itemId, strokes, anchor) =>
+      updateRow(rowId, (row) => {
+        const t = trackOf(row, side);
+        const idx = t.qcMarkupItems.findIndex((item) => item.id === itemId);
+        if (idx < 0) return row;
+        const stamp = stampNow();
+        const items = t.qcMarkupItems.map((item, i) =>
+          i === idx ? { ...item, strokes, anchor } : item,
+        );
+        return touchRowField(row, trackPath(side, 'qcMarkupItems'), items, stamp);
+      }),
+
+    updateQcMarkupItemGeometry: (rowId, side, itemId, patch, options = {}) =>
+      updateRow(
+        rowId,
+        (row) => {
+          const t = trackOf(row, side);
+          const idx = t.qcMarkupItems.findIndex((item) => item.id === itemId);
+          if (idx < 0) return row;
+          const stamp = stampNow();
+          const items = t.qcMarkupItems.map((item, i) => {
+            if (i !== idx) return item;
+            return {
+              ...item,
+              ...(patch.strokes !== undefined ? { strokes: patch.strokes } : {}),
+              ...(patch.anchor !== undefined ? { anchor: patch.anchor } : {}),
+              ...(patch.scale !== undefined ? { scale: patch.scale } : {}),
+            };
+          });
+          return touchRowField(row, trackPath(side, 'qcMarkupItems'), items, stamp);
+        },
+        options.dragging ? { key: `drag:${rowId}:${side}:qcMarkup:${itemId}`, at: Date.now() } : uniqueEdit(),
+      ),
+
+    applyQcMarkupStyleToAll: (rowId, side, patch) =>
+      updateRow(rowId, (row) => {
+        const t = trackOf(row, side);
+        if (t.qcMarkupItems.length === 0) return row;
+        const stamp = stampNow();
+        const items = t.qcMarkupItems.map((item) => ({
+          ...item,
+          ...(patch.scale !== undefined ? { scale: patch.scale } : {}),
+          strokes:
+            patch.width !== undefined
+              ? item.strokes.map((st) => ({ ...st, width: patch.width }))
+              : item.strokes,
+        }));
+        return touchRowField(row, trackPath(side, 'qcMarkupItems'), items, stamp);
+      }),
+
+    updateQcMarkupNote: (rowId, side, itemId, note) =>
+      updateRow(
+        rowId,
+        (row) => {
+          const t = trackOf(row, side);
+          const idx = t.qcMarkupItems.findIndex((item) => item.id === itemId);
+          if (idx < 0 || t.qcMarkupItems[idx].note === note) return row;
+          const stamp = stampNow();
+          const items = t.qcMarkupItems.map((item, i) => (i === idx ? { ...item, note } : item));
+          const next = touchRowField(row, trackPath(side, 'qcMarkupItems'), items, stamp);
+          return syncRejectRoundOnTrack(next, side, 'qc', stamp, false);
+        },
+        { key: `type:${rowId}:${side}:qcMarkup:${itemId}`, at: Date.now() },
+      ),
+
+    deleteQcMarkupItem: (rowId, side, itemId) =>
+      updateRow(rowId, (row) => {
+        const t = trackOf(row, side);
+        if (!t.qcMarkupItems.some((item) => item.id === itemId)) return row;
+        const stamp = stampNow();
+        const filtered = t.qcMarkupItems
+          .filter((item) => item.id !== itemId)
+          .map((item, index) => ({ ...item, number: index + 1 }));
+        return touchRowField(row, trackPath(side, 'qcMarkupItems'), filtered, stamp);
+      }),
+
+    toggleQcMarkupFixed: (rowId, side, itemId, fixed) =>
+      updateRow(rowId, (row) => {
+        const t = trackOf(row, side);
+        const idx = t.qcMarkupItems.findIndex((item) => item.id === itemId);
+        if (idx < 0) return row;
+        const target = t.qcMarkupItems[idx];
+        const nextFixed = fixed !== undefined ? fixed : !target.fixed;
+        if (target.fixed === nextFixed) return row;
+        const stamp = stampNow();
+        const who = getIdentity()?.name ?? '';
+        const items = t.qcMarkupItems.map((item, i) =>
+          i === idx
+            ? {
+                ...item,
+                fixed: nextFixed,
+                fixedBy: nextFixed ? who || undefined : undefined,
+                fixedAt: nextFixed ? stamp.t : undefined,
+              }
+            : item,
+        );
+        let next = touchRowField(row, trackPath(side, 'qcMarkupItems'), items, stamp);
+        if (!nextFixed && t.qcReadyForRecheck) {
+          next = touchRowField(next, trackPath(side, 'qcReadyForRecheck'), false, stamp);
+        }
+        return next;
+      }),
+
+    setQcReadyForRecheck: (rowId, side, ready) =>
+      set((s) => {
+        const row = s.doc.rows[rowId];
+        if (!row) return s;
+        const t = trackOf(row, side);
+        const stamp = stampNow();
+        const who = getIdentity()?.name ?? '';
+        let next = row;
+        if (ready && t.qcMarkupItems.some((item) => !item.fixed)) {
+          const allChecked = t.qcMarkupItems.map((item) =>
+            item.fixed
+              ? item
+              : {
+                  ...item,
+                  fixed: true,
+                  fixedBy: who || undefined,
+                  fixedAt: stamp.t,
+                },
+          );
+          next = touchRowField(next, trackPath(side, 'qcMarkupItems'), allChecked, stamp);
+        }
+        if (trackOf(next, side).qcReadyForRecheck !== ready) {
+          next = touchRowField(next, trackPath(side, 'qcReadyForRecheck'), ready, stamp);
+        }
+        if (next === row) return s;
+        let notifications = s.doc.notifications ?? {};
+        if (ready) {
+          notifications = upsertNotificationInDoc(s.doc, next, {
+            side,
+            kind: 'fix-ready',
+          }).notifications;
+        }
+        return {
+          doc: { ...s.doc, rows: { ...s.doc.rows, [rowId]: next }, notifications },
+          revision: s.revision + 1,
+          lastEdit: uniqueEdit(),
+        };
+      }),
 
     addComment: (rowId, input) => {
       const text = input.text.trim();
@@ -348,9 +1046,11 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
     },
 
     setCommentResolved: (rowId, commentId, resolved) =>
-      updateRow(rowId, (row) => {
+      set((s) => {
+        const row = s.doc.rows[rowId];
+        if (!row) return s;
         const c = row.comments[commentId];
-        if (!c || c.resolved === resolved) return row;
+        if (!c || c.resolved === resolved) return s;
         const updated: ShotComment = {
           ...c,
           resolved,
@@ -358,7 +1058,67 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
           resolvedAt: Date.now(),
           resolvedDevice: getDeviceId(),
         };
-        return { ...row, comments: { ...row.comments, [commentId]: updated } };
+        const nextRow: ShotRow = { ...row, comments: { ...row.comments, [commentId]: updated } };
+        let notifications = s.doc.notifications ?? {};
+        if (resolved && c.kind === 'concern') {
+          const targetSide = c.side ?? activeSides(nextRow, propertyList(s.doc.properties))[0] ?? 'mag';
+          notifications = upsertNotificationInDoc(s.doc, nextRow, {
+            side: targetSide,
+            kind: 'fix-ready',
+            message: `Resolved concern: "${c.text}"`,
+          }).notifications;
+        }
+        return {
+          doc: { ...s.doc, rows: { ...s.doc.rows, [rowId]: nextRow }, notifications },
+          revision: s.revision + 1,
+          lastEdit: uniqueEdit(),
+        };
+      }),
+
+    sendNotification: (input) => {
+      let createdId = '';
+      set((s) => {
+        const row = s.doc.rows[input.rowId];
+        if (!row) return s;
+        const res = upsertNotificationInDoc(s.doc, row, input);
+        createdId = res.id;
+        return {
+          doc: { ...s.doc, notifications: res.notifications },
+          revision: s.revision + 1,
+          lastEdit: uniqueEdit(),
+        };
+      });
+      return createdId;
+    },
+
+    acknowledgeNotification: (id, acknowledged = true) =>
+      set((s) => {
+        const n = s.doc.notifications?.[id];
+        if (!n || n.acknowledged === acknowledged) return s;
+        const who = getIdentity()?.name?.trim() || 'Executive';
+        const updated: ReviewNotification = {
+          ...n,
+          acknowledged,
+          acknowledgedBy: acknowledged ? who : '',
+          acknowledgedAt: Date.now(),
+          acknowledgedDevice: getDeviceId(),
+        };
+        return {
+          doc: { ...s.doc, notifications: { ...s.doc.notifications, [id]: updated } },
+          revision: s.revision + 1,
+          lastEdit: uniqueEdit(),
+        };
+      }),
+
+    acknowledgeAllNotifications: () =>
+      set((s) => {
+        const next = ackNotificationsWhere(s.doc.notifications ?? {}, () => true);
+        if (next === s.doc.notifications) return s;
+        return {
+          doc: { ...s.doc, notifications: next },
+          revision: s.revision + 1,
+          lastEdit: uniqueEdit(),
+        };
       }),
 
     batchSetStage: (rowIds, target, stage, done) => {
@@ -385,6 +1145,22 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         }
         return next;
       });
+      if (retoucher.trim()) {
+        get().registerStaffMember(retoucher.trim());
+      }
+    },
+
+    batchSetSelectType: (rowIds, target, selectType) => {
+      const stamp = stampNow();
+      const properties = propertyList(get().doc.properties);
+      updateRows(rowIds, (row) => {
+        let next = row;
+        for (const side of sidesOf(row, target, properties)) {
+          if (trackOf(next, side).selectType === selectType) continue;
+          next = touchRowField(next, trackPath(side, 'selectType'), selectType, stamp);
+        }
+        return next;
+      });
     },
 
     batchSetField: (rowIds, path, value) => {
@@ -395,6 +1171,10 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
     batchSetOn: (rowIds, side, on) => {
       const stamp = stampNow();
       updateRows(rowIds, (row) => (trackOf(row, side).on === on && row.tracks[side] ? row : touchRowField(row, trackPath(side, 'on'), on, stamp)));
+      set((s) => {
+        const merged = new Set([...s.pinnedRowIds, ...rowIds]);
+        return { pinnedRowIds: [...merged] };
+      });
     },
 
     addProperty: (name) => {
@@ -448,9 +1228,28 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         };
       }),
 
-    setFilters: (patch) => set((s) => ({ filters: { ...s.filters, ...patch } })),
-    resetFilters: () => set({ filters: { ...defaultFilters } }),
-    setView: (view) => set({ view }),
+    addWatchlistRule: (rule) =>
+      set((s) => {
+        const trimmed = rule.trim();
+        if (!trimmed) return s;
+        const base = Array.isArray(s.doc.watchlistCustom) ? s.doc.watchlistCustom : [];
+        if (base.some((r) => r.toLowerCase() === trimmed.toLowerCase())) return s;
+        const watchlistCustom = mergeStaffRoster(base, [trimmed]).roster;
+        return { doc: { ...s.doc, watchlistCustom }, revision: s.revision + 1, lastEdit: uniqueEdit() };
+      }),
+
+    removeWatchlistRule: (rule) =>
+      set((s) => {
+        const trimmed = rule.trim().toLowerCase();
+        const base = Array.isArray(s.doc.watchlistCustom) ? s.doc.watchlistCustom : [];
+        const watchlistCustom = base.filter((r) => r.toLowerCase() !== trimmed);
+        if (watchlistCustom.length === base.length) return s;
+        return { doc: { ...s.doc, watchlistCustom }, revision: s.revision + 1, lastEdit: uniqueEdit() };
+      }),
+
+    setFilters: (patch) => set((s) => ({ filters: { ...s.filters, ...patch }, pinnedRowIds: [] })),
+    resetFilters: () => set({ filters: { ...defaultFilters }, pinnedRowIds: [] }),
+    setView: (view) => set({ view, pinnedRowIds: [] }),
     setGridZoom: (zoom) => set({ gridZoom: Math.max(0.6, Math.min(1.8, zoom)) }),
 
     select: (rowIds) => set({ selectedRowIds: [...rowIds] }),
@@ -464,7 +1263,7 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
     openRow: (rowId) =>
       set((s) => ({
         activeRowId: rowId,
-        view: rowId && s.view === 'overview' ? 'shots' : s.view,
+        view: rowId && (s.view === 'overview' || s.view === 'analytics') ? 'shots' : s.view,
       })),
   };
 });

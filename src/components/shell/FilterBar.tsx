@@ -3,11 +3,11 @@ import { useTrackerStore } from '@/state/useTrackerStore';
 import { useShallow } from 'zustand/react/shallow';
 import { filtersActive, type Filters } from '@/state/selectors';
 import { PIPELINE_STAGES, STAGE_LABELS } from '@/state/schema';
-import { useProperties } from '@/components/ui/hooks';
+import { useIdentity, useProperties, useRetouchers } from '@/components/ui/hooks';
 
 /**
- * Filters shared by the Shots grid and the Sheet. Stage and select filters
- * follow the property filter: "Magazine + waiting on QC" means shots whose
+ * Filters shared by the Shots grid and the Sheet. Stage, select, and retoucher
+ * filters follow the property filter: "Magazine + waiting on QC" means shots whose
  * *magazine* track is at QC, whatever their other properties are doing.
  */
 export function FilterBar({ shown, total, children }: { shown: number; total: number; children?: ReactNode }) {
@@ -15,8 +15,15 @@ export function FilterBar({ shown, total, children }: { shown: number; total: nu
   const setFilters = useTrackerStore((s) => s.setFilters);
   const resetFilters = useTrackerStore((s) => s.resetFilters);
   const properties = useProperties();
+  const identity = useIdentity();
+  const retouchers = useRetouchers();
   // A filter on a property since hidden shows as "All properties" rather than nothing.
   const propertyValue = ['all', 'shared', 'none'].includes(filters.property) || properties.some((p) => p.id === filters.property) ? filters.property : 'all';
+
+  const myStaffName = identity?.role === 'staff' ? identity.name.trim() : '';
+  const isMyShotsActive =
+    Boolean(myStaffName) &&
+    (filters.retoucher === 'mine' || filters.retoucher.trim().toLowerCase() === myStaffName.toLowerCase());
 
   const select = <K extends keyof Filters>(key: K, options: Array<[Filters[K], string]>) => (
     <select
@@ -59,20 +66,55 @@ export function FilterBar({ shown, total, children }: { shown: number; total: nu
         ['concerns', 'Open concerns'],
         ['any', 'Needs attention'],
       ])}
+      <select
+        className={`field field-select ${filters.retoucher !== 'all' ? 'field-active' : ''}`}
+        value={filters.retoucher}
+        onChange={(e) => setFilters({ retoucher: e.target.value })}
+        title="Filter by assigned retoucher"
+      >
+        <option value="all">All retouchers</option>
+        {myStaffName && <option value="mine">My shots ({myStaffName})</option>}
+        <option value="unassigned">Unassigned retoucher</option>
+        {retouchers.length > 0 && (
+          <optgroup label="Production staff">
+            {retouchers.map((name) => (
+              <option key={name} value={name}>
+                {name}
+              </option>
+            ))}
+          </optgroup>
+        )}
+      </select>
+      {myStaffName && (
+        <button
+          type="button"
+          className={`btn btn-sm ${isMyShotsActive ? 'btn-primary' : ''}`}
+          onClick={() => setFilters({ retoucher: isMyShotsActive ? 'all' : 'mine' })}
+          title={`Show only shots assigned to ${myStaffName}`}
+        >
+          My Shots
+        </button>
+      )}
       {select('shotType', [
         ['all', 'Any shot type'],
         ['closeup', 'Close-ups'],
         ['longshot', 'Longshots'],
         ['unassigned', 'Type not set'],
       ])}
-      {select('select', [
-        ['all', 'Main & alt'],
-        ['main', 'Main selects'],
-        ['alt', 'Alt shots'],
-      ])}
+      <div className="segmented segmented-sm" title="Filter by Main Select or Alt">
+        <button type="button" className={filters.select === 'all' ? 'seg-active' : ''} onClick={() => setFilters({ select: 'all' })}>
+          All
+        </button>
+        <button type="button" className={filters.select === 'main' ? 'seg-active' : ''} onClick={() => setFilters({ select: 'main' })}>
+          Selects
+        </button>
+        <button type="button" className={filters.select === 'alt' ? 'seg-active' : ''} onClick={() => setFilters({ select: 'alt' })}>
+          Alts
+        </button>
+      </div>
       <input
         className="field filter-search"
-        placeholder="Search shot #, file, retoucher, comments…"
+        placeholder="Search shot #, description, retoucher…"
         value={filters.search}
         onChange={(e) => setFilters({ search: e.target.value })}
       />
@@ -86,3 +128,4 @@ export function FilterBar({ shown, total, children }: { shown: number; total: nu
     </div>
   );
 }
+

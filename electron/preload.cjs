@@ -55,6 +55,8 @@ contextBridge.exposeInMainWorld('phototrack', {
   elvisListFiles: (config, folder) => ipcRenderer.invoke('elvis:listFiles', config, folder),
   elvisFetchImage: (config, url) => ipcRenderer.invoke('elvis:fetchImage', config, url),
   elvisFindFile: (config, assetPath) => ipcRenderer.invoke('elvis:findFile', config, assetPath),
+  elvisFindRelayFiles: (config, assetPath) => ipcRenderer.invoke('elvis:findRelayFiles', config, assetPath),
+  elvisRemoveFiles: (config, ids) => ipcRenderer.invoke('elvis:removeFiles', config, ids),
   elvisDownload: (config, url) => ipcRenderer.invoke('elvis:download', config, url),
   elvisUpload: (config, file) => ipcRenderer.invoke('elvis:upload', config, file),
 });

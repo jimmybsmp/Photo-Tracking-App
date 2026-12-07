@@ -15,7 +15,8 @@ import type { TrackerDocument } from './schema';
  * all of its structure.
  */
 
-const LIMIT = 100;
+const LIMIT = 40;
+const FULL_ASSET_RETENTION = 8;
 const COALESCE_MS = 1500;
 
 let past: TrackerDocument[] = [];
@@ -26,6 +27,32 @@ let travelling = false;
 type Listener = () => void;
 const listeners = new Set<Listener>();
 const notify = () => listeners.forEach((l) => l());
+
+/**
+ * Strip heavy 1600px `reviewUrl` strings from assets in older undo snapshots
+ * when those assets are no longer present in the live document (for example,
+ * superseded Elvis preview versions or deleted photos), while keeping `thumbUrl`
+ * intact so deep undo still shows the picture.
+ */
+function compactOldSnapshots(activeAssets: TrackerDocument['assets']): void {
+  const cutoff = past.length - FULL_ASSET_RETENTION;
+  for (let i = 0; i < cutoff; i++) {
+    const snap = past[i];
+    if (snap.assets === activeAssets) continue;
+    let nextAssets: TrackerDocument['assets'] | null = null;
+    for (const hash in snap.assets) {
+      if (activeAssets[hash]) continue;
+      const asset = snap.assets[hash];
+      if (asset && asset.reviewUrl && asset.thumbUrl) {
+        nextAssets = nextAssets ?? { ...snap.assets };
+        nextAssets[hash] = { ...asset, reviewUrl: '' };
+      }
+    }
+    if (nextAssets) {
+      past[i] = { ...snap, assets: nextAssets };
+    }
+  }
+}
 
 export function onHistoryChange(listener: Listener): () => void {
   listeners.add(listener);
@@ -50,6 +77,9 @@ export function startHistory(): () => void {
 
     past.push(prev.doc);
     if (past.length > LIMIT) past.shift();
+    if (prev.doc.assets !== state.doc.assets) {
+      compactOldSnapshots(state.doc.assets);
+    }
     if (future.length > 0) future = [];
     notify();
   });

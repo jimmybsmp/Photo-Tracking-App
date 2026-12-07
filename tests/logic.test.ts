@@ -6,21 +6,24 @@
  *
  * Run with `npm run test:logic` (bundled by scripts/test-logic.mjs).
  */
-import { SCHEMA_VERSION, defaultProperties, migrate, trackOf, withLegacyFields, type AssetMeta, type ShotRow, type TrackerDocument } from '@/state/schema';
+import { SCHEMA_VERSION, defaultProperties, emptyDocument, migrate, trackOf, withLegacyFields, type AssetMeta, type ShotRow, type TrackerDocument } from '@/state/schema';
 import { propertyList } from '@/state/properties';
 import {
   activeSides,
   attentionItems,
   computeStats,
+  currentMilestone,
   defaultFilters,
   isRejected,
   isRowComplete,
   isShared,
   isSideComplete,
+  knownRetouchers,
   layoutSlots,
   matchesFilters,
   nextStage,
   openConcerns,
+  qcMarkupProgress,
   rejectsOf,
   sideStatusLabel,
 } from '@/state/selectors';
@@ -33,6 +36,12 @@ import { normalizeElvisConfig, type ElvisConfig } from '@/lib/elvis/types';
 import { io, linkShot, lookupAsset, shareProject, syncNow, unlinkShot, useSyncStore } from '@/lib/elvis/autoSync';
 import { sharedPayload } from '@/lib/elvis/sharedFile';
 import { packDelta, unpackDelta } from '@/lib/projectFiles';
+import {
+  analyzeDocument,
+  decryptAnalyticsSnapshot,
+  encryptAnalyticsSnapshot,
+  isEncryptedAnalyticsEnvelope,
+} from '@/lib/analytics';
 import type { DesktopBridge } from '@/lib/desktop';
 // The real Elvis client against the strict mock server, over plain Node HTTP.
 import { createElvisClient } from '../electron/elvisClient.cjs';
@@ -341,6 +350,104 @@ async function main() {
     const v4 = migrate({ schemaVersion: 4, rows: { r: { id: 'r', tracks: { mag: { on: true } } } }, rowIds: ['r'] }).doc;
     props = propertyList(v4.properties);
     check('a v4 file opens with nothing on reject', v4.schemaVersion === SCHEMA_VERSION && !v4.rows.r.tracks.mag.qcReject && !isRejected(v4.rows.r, props));
+
+    // 2-step QC OK vs QC Reject, reject notes, and reference JPEG
+    store().setQcDecision(id, 'mag', 'reject');
+    store().setField(id, 'mag.qcRejectNotes', 'Fix halo around collar');
+    const refAsset = fakeAsset('qc-markup.jpg', new Uint8Array([10, 20, 30, 40]));
+    store().assignQcRejectRef(id, 'mag', refAsset);
+    store().setField(id, 'mag.officeRejectNotes', 'Try warmer expression');
+    row = store().doc.rows[id];
+    check('QC Reject clears QC OK and stores reject points + reference JPEG', row.tracks.mag.qcReject && !row.tracks.mag.pipeline.qc && row.tracks.mag.qcRejectNotes === 'Fix halo around collar' && row.tracks.mag.qcRejectRefHash === refAsset.hash && Boolean(store().doc.assets[refAsset.hash]));
+    check('search finds shots by QC reject points and office reject notes', matchesFilters(row, { ...defaultFilters, search: 'collar' }, props) && matchesFilters(row, { ...defaultFilters, search: 'warmer expression' }, props));
+    const deltaWithRef = buildDelta(store().doc, 0);
+    check('delta export carries QC reject reference JPEG asset', Boolean(deltaWithRef.assets[refAsset.hash]));
+    store().setQcDecision(id, 'mag', 'ok');
+    row = store().doc.rows[id];
+    check('switching to QC OK marks pipeline.qc true and clears qcReject', row.tracks.mag.pipeline.qc && !row.tracks.mag.qcReject);
+
+    // In-App QC Light-Booth Markup & Retoucher Fix Checklist
+    store().setField(id, 'mag.officeReject', false);
+    const item1 = store().addQcMarkupItem(id, 'mag', {
+      note: 'Remove dust speck top right',
+      strokes: [{ tool: 'circle', color: '#ef4444', points: [[0.7, 0.2], [0.8, 0.3]] }],
+      anchor: [0.75, 0.2],
+    });
+    const item2 = store().addQcMarkupItem(id, 'mag', {
+      note: 'Fix magenta cast on lapel',
+      strokes: [{ tool: 'arrow', color: '#facc15', points: [[0.4, 0.5], [0.5, 0.6]] }],
+      anchor: [0.4, 0.5],
+    });
+    row = store().doc.rows[id];
+    check('drawing a QC markup item automatically activates QC Reject and numbers items #1, #2', row.tracks.mag.qcReject && !row.tracks.mag.pipeline.qc && row.tracks.mag.qcMarkupItems.length === 2 && row.tracks.mag.qcMarkupItems[0].number === 1 && row.tracks.mag.qcMarkupItems[1].number === 2);
+    check('search matches inside numbered QC markup notes', matchesFilters(row, { ...defaultFilters, search: 'magenta cast' }, props));
+
+    setIdentity({ name: 'Retoucher Sam', role: 'staff' });
+    store().toggleQcMarkupFixed(id, 'mag', item1, true);
+    row = store().doc.rows[id];
+    let prog = qcMarkupProgress(row, 'mag');
+    check('retoucher checking off item #1 updates progress to 1/2 fixed', prog.fixed === 1 && prog.total === 2 && !prog.allFixed && row.tracks.mag.qcMarkupItems[0].fixedBy === 'Retoucher Sam');
+    check('milestone badge shows QC Rej (1/2)', currentMilestone(row, 'mag').shortLabel === 'QC Rej (1/2)');
+
+    store().setQcReadyForRecheck(id, 'mag', true);
+    row = store().doc.rows[id];
+    prog = qcMarkupProgress(row, 'mag');
+    check('marking Ready for Re-QC checks off remaining items and sets qcReadyForRecheck', prog.allFixed && prog.readyForRecheck && sideStatusLabel(row, 'mag') === 'Ready for Re-QC' && currentMilestone(row, 'mag').shortLabel === 'Ready Re-QC');
+
+    // Moving, resizing, redrawing, and scaling line width & point size
+    store().updateQcMarkupItemGeometry(id, 'mag', item1, {
+      anchor: [0.82, 0.18],
+      scale: 0.6,
+      strokes: [{ tool: 'circle', color: '#22d3ee', width: 1.2, points: [[0.72, 0.15], [0.85, 0.28]] }],
+    });
+    row = store().doc.rows[id];
+    check(
+      'moving/resizing a QC markup item updates its anchor, stroke points, line width, and point scale',
+      row.tracks.mag.qcMarkupItems[0].anchor[0] === 0.82 &&
+        row.tracks.mag.qcMarkupItems[0].scale === 0.6 &&
+        row.tracks.mag.qcMarkupItems[0].strokes[0].width === 1.2 &&
+        row.tracks.mag.qcMarkupItems[0].strokes[0].color === '#22d3ee',
+    );
+
+    store().replaceQcMarkupItemStrokes(
+      id,
+      'mag',
+      item2,
+      [{ tool: 'rect', color: '#4ade80', width: 2.0, points: [[0.35, 0.45], [0.55, 0.65]] }],
+      [0.35, 0.45],
+    );
+    row = store().doc.rows[id];
+    check(
+      'redrawing a QC markup item replaces its drawing while keeping its note text and # number intact',
+      row.tracks.mag.qcMarkupItems[1].number === 2 &&
+        row.tracks.mag.qcMarkupItems[1].note === 'Fix magenta cast on lapel' &&
+        row.tracks.mag.qcMarkupItems[1].strokes[0].tool === 'rect',
+    );
+
+    store().applyQcMarkupStyleToAll(id, 'mag', { width: 1.2, scale: 0.6 });
+    row = store().doc.rows[id];
+    check(
+      'applyQcMarkupStyleToAll sets fine line width and small point scale across all marks',
+      row.tracks.mag.qcMarkupItems.every((i) => i.scale === 0.6 && i.strokes.every((s) => s.width === 1.2)),
+    );
+
+    const deltaMarkup = buildDelta(store().doc, 0);
+    const mergedMarkup = mergeDelta(emptyDocument(), deltaMarkup).doc;
+    check(
+      'delta export/merge preserves numbered QC markup items, custom line width, point scale, and Ready for Re-QC status',
+      mergedMarkup.rows[id].tracks.mag.qcMarkupItems.length === 2 &&
+        mergedMarkup.rows[id].tracks.mag.qcMarkupItems[0].scale === 0.6 &&
+        mergedMarkup.rows[id].tracks.mag.qcMarkupItems[0].strokes[0].width === 1.2 &&
+        mergedMarkup.rows[id].tracks.mag.qcReadyForRecheck === true,
+    );
+
+    store().deleteQcMarkupItem(id, 'mag', item1);
+    row = store().doc.rows[id];
+    check('deleting item #1 renumbers remaining item to #1', row.tracks.mag.qcMarkupItems.length === 1 && row.tracks.mag.qcMarkupItems[0].id === item2 && row.tracks.mag.qcMarkupItems[0].number === 1);
+
+    store().setQcDecision(id, 'mag', 'ok');
+    row = store().doc.rows[id];
+    check('approving 2 QC OK after print recheck clears qcReject and qcReadyForRecheck', row.tracks.mag.pipeline.qc && !row.tracks.mag.qcReject && !row.tracks.mag.qcReadyForRecheck);
   }
 
   /* ---------------------------------------------------------------- */
@@ -381,6 +488,267 @@ async function main() {
     check('a crop made at one site reaches the others', siteB.rows[c].tracks.mag.crop?.zoom === 2 && siteB.rows[c].fieldTimes['mag.crop']?.u === 'A');
     const v5 = migrate({ schemaVersion: 5, rows: { r: { id: 'r', tracks: { mag: { on: true } } } }, rowIds: ['r'] }).doc;
     check('a v5 file opens uncropped', v5.schemaVersion === SCHEMA_VERSION && v5.rows.r.tracks.mag.crop === null);
+
+    // Alt reordering within a slot (moveRowAmongSiblings)
+    const slot2Before = layoutSlots(store().doc, 'mag')[0];
+    check('slot 2 starts with alts [B, F]', slot2Before.alts.join() === [b, e2].join());
+    store().moveRowAmongSiblings(e2, slot2Before.alts, -1);
+    const slot2After = layoutSlots(store().doc, 'mag')[0];
+    check('moveRowAmongSiblings reorders Alt F ahead of Alt B in slot 2', slot2After.alts.join() === [e2, b].join(), slot2After.alts);
+
+    // Production staff roster & retoucher filtering across Sheet, Grid, and Layout views
+    store().registerStaffMember('Maya Lin');
+    store().registerStaffMember('Carlos Vega');
+    store().setField(c, 'mag.retoucher', 'Maya Lin', { typing: false });
+    store().setField(b, 'mag.retoucher', 'Carlos Vega', { typing: false });
+    const rosterList = knownRetouchers(store().doc, { name: 'Elena Rostova', role: 'staff' });
+    check(
+      'knownRetouchers combines signed-in staff, registered staffRoster, and assigned retouchers',
+      rosterList.includes('Maya Lin') && rosterList.includes('Carlos Vega') && rosterList.includes('Elena Rostova'),
+      rosterList,
+    );
+    const props = propertyList(store().doc.properties);
+    setIdentity({ name: 'Maya Lin', role: 'staff' });
+    check(
+      'retoucher filter "mine" matches only shots assigned to the signed-in production staff member',
+      matchesFilters(store().doc.rows[c], { ...defaultFilters, retoucher: 'mine' }, props) &&
+        !matchesFilters(store().doc.rows[b], { ...defaultFilters, retoucher: 'mine' }, props),
+    );
+    check(
+      'retoucher filter by name matches only shots assigned to that retoucher',
+      matchesFilters(store().doc.rows[b], { ...defaultFilters, retoucher: 'Carlos Vega' }, props) &&
+        !matchesFilters(store().doc.rows[c], { ...defaultFilters, retoucher: 'Carlos Vega' }, props),
+    );
+    check(
+      'retoucher filter "unassigned" matches shots without a retoucher',
+      matchesFilters(store().doc.rows[a], { ...defaultFilters, retoucher: 'unassigned' }, props) &&
+        !matchesFilters(store().doc.rows[c], { ...defaultFilters, retoucher: 'unassigned' }, props),
+    );
+    const mayaSlots = layoutSlots(store().doc, 'mag', 'Maya Lin');
+    check(
+      'layoutSlots filtered by retoucher keeps only slots and cards assigned to that retoucher',
+      mayaSlots.length === 1 && mayaSlots[0].position === '2' && mayaSlots[0].mains.join() === c && mayaSlots[0].alts.length === 0,
+      mayaSlots,
+    );
+    const deltaRoster = buildDelta(store().doc, 0);
+    const mergedRosterDoc = mergeDelta(emptyDocument(), deltaRoster).doc;
+    check(
+      'delta sync carries and union-merges staffRoster across sites',
+      mergedRosterDoc.staffRoster.includes('Maya Lin') && mergedRosterDoc.staffRoster.includes('Carlos Vega'),
+      mergedRosterDoc.staffRoster,
+    );
+
+    // Executive Review Notifications (shot finished, fix finished, custom message, and executive acknowledgment)
+    setIdentity({ name: 'Maya Lin', role: 'staff' });
+    store().setStage(c, 'mag', 'retouched', true);
+    const notifsAfterRetouch = Object.values(store().doc.notifications).filter((n) => n.rowId === c && n.side === 'mag' && !n.acknowledged);
+    check(
+      'marking a shot Retouched automatically creates an unacknowledged shot-ready notification for the Executive console',
+      notifsAfterRetouch.length === 1 && notifsAfterRetouch[0].kind === 'shot-ready' && notifsAfterRetouch[0].sender === 'Maya Lin',
+      notifsAfterRetouch,
+    );
+
+    store().setQcDecision(c, 'mag', 'reject');
+    store().addQcMarkupItem(c, 'mag', {
+      note: 'Brighten eyes slightly',
+      strokes: [{ tool: 'pin', color: '#ef4444', points: [[0.5, 0.4]] }],
+      anchor: [0.5, 0.4],
+    });
+    store().setQcReadyForRecheck(c, 'mag', true);
+    const fixNotif = Object.values(store().doc.notifications).find((n) => n.rowId === c && n.side === 'mag' && n.kind === 'fix-ready' && !n.acknowledged);
+    check(
+      'marking Ready for Re-QC automatically creates an unacknowledged fix-ready notification for the Executive console',
+      Boolean(fixNotif) && fixNotif!.sender === 'Maya Lin' && /1 QC markup point/.test(fixNotif!.message),
+      fixNotif,
+    );
+
+    const customId = store().sendNotification({
+      rowId: c,
+      side: 'mag',
+      kind: 'custom',
+      message: 'Color grade matched to cover spread — ready for your look',
+    });
+    const deltaNotif = buildDelta(store().doc, 0);
+    const execSiteDoc = mergeDelta(emptyDocument(), deltaNotif).doc;
+    check(
+      'notifications travel in delta sync to the Executive console with message and sender intact',
+      execSiteDoc.notifications[customId]?.message === 'Color grade matched to cover spread — ready for your look' &&
+        !execSiteDoc.notifications[customId]?.acknowledged,
+      execSiteDoc.notifications[customId],
+    );
+
+    setIdentity({ name: 'Exec', role: 'executive' });
+    store().acknowledgeNotification(customId, true);
+    const deltaAck = buildDelta(store().doc, 0);
+    const afterAckMerge = mergeDelta(execSiteDoc, deltaAck).doc;
+    check(
+      'acknowledging a notification on the Executive console syncs back as acknowledged',
+      afterAckMerge.notifications[customId]?.acknowledged === true &&
+        afterAckMerge.notifications[customId]?.acknowledgedBy === 'Exec',
+      afterAckMerge.notifications[customId],
+    );
+
+    // Streamlined Shot Creation, Slide Duplication as Alt, and Pinned Row Retention
+    setIdentity({ name: 'Designer', role: 'staff' });
+    const preAssignedId = store().addRow({
+      propIds: ['mag'],
+      position: 'Slide 4',
+      selectType: 'main',
+      notes: 'Opening hero spread',
+      shotType: 'longshot',
+    });
+    const preAssignedRow = store().doc.rows[preAssignedId];
+    check(
+      'addRow with options pre-assigns the selected property, position, selectType, description, and shotType',
+      preAssignedRow.tracks.mag.on === true &&
+        preAssignedRow.tracks.mag.position === 'Slide 4' &&
+        preAssignedRow.tracks.mag.selectType === 'main' &&
+        preAssignedRow.notes === 'Opening hero spread' &&
+        preAssignedRow.shotType === 'longshot',
+      preAssignedRow,
+    );
+
+    const dupAltId = store().duplicateRowAsAlt(preAssignedId, 'mag');
+    const dupAltRow = dupAltId ? store().doc.rows[dupAltId] : null;
+    check(
+      'duplicateRowAsAlt copies property, slot position, description, and shotType into a new Alt shot with empty photo ready for replacement',
+      Boolean(dupAltRow) &&
+        dupAltRow!.tracks.mag.on === true &&
+        dupAltRow!.tracks.mag.position === 'Slide 4' &&
+        dupAltRow!.tracks.mag.selectType === 'alt' &&
+        dupAltRow!.notes === 'Opening hero spread' &&
+        dupAltRow!.shotType === 'longshot' &&
+        dupAltRow!.imageHash === null,
+      dupAltRow,
+    );
+
+    const importedAltIds = store().addRowsFromAssets(
+      [fakeAsset('IMG_9001.jpg', new Uint8Array([1, 2, 3]))],
+      { propIds: ['pr'], position: '2', selectType: 'alt', notes: 'Press kit alternate', shotType: 'closeup' },
+    );
+    const importedAltRow = store().doc.rows[importedAltIds[0]];
+    check(
+      'addRowsFromAssets with options assigns dropped photos directly to the chosen property, slot, and role',
+      importedAltRow.tracks.pr.on === true &&
+        importedAltRow.tracks.pr.position === '2' &&
+        importedAltRow.tracks.pr.selectType === 'alt' &&
+        importedAltRow.notes === 'Press kit alternate' &&
+        importedAltRow.shotType === 'closeup',
+      importedAltRow,
+    );
+
+    store().clearPinnedRows();
+    const unassignedId = store().addRow();
+    store().clearPinnedRows();
+    store().setField(unassignedId, 'mag.on', true);
+    check(
+      'changing a shot’s property assignment pins its row ID so it stays visible on screen until the user switches views or refreshes filters',
+      store().pinnedRowIds.includes(unassignedId),
+      store().pinnedRowIds,
+    );
+    store().setFilters({ property: 'mag' });
+    check(
+      'changing filters clears pinnedRowIds',
+      store().pinnedRowIds.length === 0,
+      store().pinnedRowIds,
+    );
+
+    // Offline QC & Retouching Rejection Analytics Engine + Encrypted .ptanalytics
+    setIdentity({ name: 'Exec', role: 'exec' });
+    const bounceRowId = store().addRow({ propIds: ['mag'], position: 'Cover', selectType: 'main' });
+    store().setField(bounceRowId, 'mag.retoucher', 'Alex');
+    // Round 1 reject: halo & skin tone
+    store().setQcDecision(bounceRowId, 'mag', 'reject');
+    store().setField(bounceRowId, 'mag.qcRejectNotes', 'Visible halo around hair cutout and magenta cast on skin');
+    store().addQcMarkupItem(bounceRowId, 'mag', {
+      anchor: [0.42, 0.28],
+      strokes: [],
+      note: 'Sensor dust spot in upper sky and fringing on hair edge',
+    });
+    const afterRound1 = store().doc.rows[bounceRowId].tracks.mag;
+    check(
+      'Round 1 QC rejection creates a persistent rejectHistory entry and updates it when markup pins and notes are added in the same round',
+      afterRound1.rejectHistory.length === 1 &&
+        afterRound1.rejectHistory[0].kind === 'qc' &&
+        afterRound1.rejectHistory[0].retoucher === 'Alex' &&
+        afterRound1.rejectHistory[0].itemCount === 1 &&
+        afterRound1.rejectHistory[0].notes.includes('Sensor dust spot') &&
+        afterRound1.rejectHistory[0].notes.includes('Visible halo'),
+      afterRound1.rejectHistory,
+    );
+
+    // Retoucher marks ready for re-check, then Exec rejects again (Round 2 back-and-forth bounce)
+    setIdentity({ name: 'Alex', role: 'retoucher' });
+    store().setQcReadyForRecheck(bounceRowId, 'mag', true);
+    setIdentity({ name: 'Exec', role: 'exec' });
+    store().setQcDecision(bounceRowId, 'mag', 'reject');
+    store().setField(bounceRowId, 'mag.qcRejectNotes', 'Still has halo around hair edge and magenta cast on skin');
+    const afterRound2 = store().doc.rows[bounceRowId].tracks.mag;
+    check(
+      'Rejecting again after Ready for Re-check appends Round 2 to rejectHistory',
+      afterRound2.rejectHistory.length === 2 &&
+        afterRound2.rejectHistory[1].notes.includes('Still has halo'),
+      afterRound2.rejectHistory,
+    );
+
+    // Even after final QC OK approval, the 2-round bounce history remains intact for post-mortem analytics
+    store().setQcDecision(bounceRowId, 'mag', 'ok');
+    const afterFinalOk = store().doc.rows[bounceRowId].tracks.mag;
+    check(
+      'Approving a previously bounced shot preserves its rejectHistory for analytics',
+      afterFinalOk.pipeline.qc === true &&
+        afterFinalOk.qcReject === false &&
+        afterFinalOk.rejectHistory.length === 2,
+      afterFinalOk,
+    );
+
+    // Custom team watchlist rule + analyzeDocument
+    store().addWatchlistRule('Check hair cutout halos at 200% zoom before submitting');
+    const snapshot = analyzeDocument(store().doc);
+    const bounceSummary = snapshot.shotBounces.find((b) => b.rowId === bounceRowId && b.side === 'mag');
+    const alexStats = snapshot.retouchers.find((r) => r.retoucher === 'Alex');
+    const haloCat = snapshot.categories.find((c) => c.id === 'halo-masking');
+    const colorCat = snapshot.categories.find((c) => c.id === 'color-skin');
+    check(
+      'analyzeDocument computes bounce counts, recurring issue categories, retoucher stats, and Pre-QC watchlist items',
+      Boolean(bounceSummary) &&
+        bounceSummary!.rounds === 2 &&
+        bounceSummary!.isCurrentlyRejected === false &&
+        Boolean(alexStats) &&
+        alexStats!.multiBouncePlacements >= 1 &&
+        Boolean(haloCat && haloCat.count >= 2) &&
+        Boolean(colorCat && colorCat.count >= 2) &&
+        snapshot.watchlist.some((w) => w.kind === 'custom' && w.title.includes('200% zoom')),
+      { bounceSummary, alexStats, haloCat, colorCat, watchlist: snapshot.watchlist },
+    );
+
+    // Passphrase-encrypted .ptanalytics round-trip
+    const encryptedJson = encryptAnalyticsSnapshot(snapshot, 'studio-secret-2026');
+    const encryptedEnvelope = JSON.parse(encryptedJson);
+    check(
+      'encryptAnalyticsSnapshot produces a valid encrypted .ptanalytics envelope with no plaintext notes exposed',
+      isEncryptedAnalyticsEnvelope(encryptedEnvelope) &&
+        !encryptedJson.includes('magenta cast on skin'),
+      encryptedEnvelope.kind,
+    );
+    const decryptedSnapshot = decryptAnalyticsSnapshot(encryptedEnvelope, 'studio-secret-2026');
+    check(
+      'decryptAnalyticsSnapshot restores the exact AnalyticsSnapshot when given the correct passphrase',
+      decryptedSnapshot.shootName === snapshot.shootName &&
+        decryptedSnapshot.totalRejectRounds === snapshot.totalRejectRounds &&
+        decryptedSnapshot.shotBounces.length === snapshot.shotBounces.length,
+      decryptedSnapshot.shootName,
+    );
+    let wrongPassRejected = false;
+    try {
+      decryptAnalyticsSnapshot(encryptedEnvelope, 'wrong-passphrase');
+    } catch {
+      wrongPassRejected = true;
+    }
+    check(
+      'decryptAnalyticsSnapshot rejects an invalid passphrase via HMAC authentication',
+      wrongPassRejected,
+    );
   }
 
   /* ---------------------------------------------------------------- */
@@ -396,6 +764,8 @@ async function main() {
       elvisListFiles: (c: ElvisConfig, folder: string) => client.listFiles(c, folder),
       elvisFetchImage: (c: ElvisConfig, url: string) => client.fetchImage(c, url),
       elvisFindFile: (c: ElvisConfig, path: string) => client.findFile(c, path),
+      elvisFindRelayFiles: (c: ElvisConfig, path: string) => client.findRelayFiles(c, path),
+      elvisRemoveFiles: (c: ElvisConfig, ids: string[]) => client.removeFiles(c, ids),
       elvisDownload: (c: ElvisConfig, url: string) => client.download(c, url),
       elvisUpload: (c: ElvisConfig, file: Parameters<DesktopBridge['elvisUpload']>[1]) => client.upload(c, file),
     } as unknown as DesktopBridge;
@@ -419,6 +789,7 @@ async function main() {
     };
     const fresh = () => (store().newProject(), store().doc);
     const filesAt = (path: string) => server.state.assets.filter((a: { metadata: { assetPath?: string } }) => a.metadata.assetPath === path);
+    const relayFiles = () => server.state.assets.filter((a: { metadata: { folderPath?: string } }) => a.metadata.folderPath === '/PhotoTrack/_relay');
     const fileContent = (path: string) => unpackDelta(new Uint8Array(server.state.files.get(filesAt(path)[0].id)));
     const byShot = (doc: TrackerDocument, shot: string): ShotRow => doc.rows[doc.rowIds.find((id) => doc.rows[id].shotNum === shot) as string];
     const uploads = () => server.state.uploads.length;
@@ -495,6 +866,55 @@ async function main() {
     london = await run(london, 'Retoucher', () => store().setCommentResolved(rowId, concern!.id, true));
     exec = await run(exec, 'Exec');
     check('…and its resolution comes back', exec.rows[rowId].comments[concern!.id]?.resolved === true);
+
+    // Remote Executive behind firewall (cannot replace existing files via /update, only /create in _relay).
+    server.setForbidReplace(true);
+    exec = await run(exec, 'Exec', () => store().setStage(rowId, 'mag', 'approved', true));
+    check(
+      'remote Executive blocked from /update publishes to _relay subfolder without error',
+      useSyncStore.getState().status === 'idle' &&
+        useSyncStore.getState().sharedFile?.usingRelay === true &&
+        relayFiles().length === 1,
+      { status: useSyncStore.getState().status, relays: relayFiles() },
+    );
+
+    const firstRelayId = relayFiles()[0].id;
+    await tick();
+    exec = await run(exec, 'Exec', () => store().setField(rowId, 'notes', 'Approved by Exec from remote state'));
+    check(
+      '…a second remote Executive edit replaces her previous relay file (self-cleanup)',
+      relayFiles().length === 1 && relayFiles()[0].id !== firstRelayId,
+      relayFiles(),
+    );
+
+    // Even if firewall also blocks /remove for the remote Executive, her updates still publish and the office Mac cleans everything up.
+    server.setForbidRemove(true);
+    await tick();
+    exec = await run(exec, 'Exec', () => store().setStage(rowId, 'pr', 'approved', true));
+    check(
+      '…even when firewall blocks /remove for Executive, her update still publishes cleanly',
+      useSyncStore.getState().status === 'idle' && relayFiles().length === 2,
+      relayFiles(),
+    );
+
+    // Now the office Mac syncs with full permissions: it receives all Executive updates, folds them into the main file, and deletes all relay files.
+    server.setForbidReplace(false);
+    server.setForbidRemove(false);
+    london = await run(london, 'Retoucher');
+    check(
+      'office Mac receives all remote Executive relay updates immediately',
+      london.rows[rowId].tracks.mag.pipeline.approved === true &&
+        london.rows[rowId].tracks.pr.pipeline.approved === true &&
+        london.rows[rowId].notes === 'Approved by Exec from remote state',
+      london.rows[rowId],
+    );
+    check(
+      '…folds the relay updates into the main shared file and deletes all temporary relay files from _relay',
+      relayFiles().length === 0 &&
+        fileContent(PATH).rows[rowId].tracks.mag.pipeline.approved === true &&
+        fileContent(PATH).rows[rowId].notes === 'Approved by Exec from remote state',
+      { relaysRemaining: relayFiles().length, mainNotes: fileContent(PATH).rows[rowId].notes },
+    );
 
     // A lost check-in race heals.
     const fileId = filesAt(PATH)[0].id;

@@ -40,9 +40,10 @@ export async function saveAction(forceDialog = false) {
   toast(`Saved ${path.split('/').pop()}`, 'good');
 }
 
-/** Print what's printable: the Layout page when it's open, else the Sheet. */
+/** Print what's printable: the Layout or Analytics page when open, else the Sheet. */
 function onSheet(run: () => void) {
-  if (store().view !== 'layout') store().setView('sheet');
+  const v = store().view;
+  if (v !== 'layout' && v !== 'analytics') store().setView('sheet');
   // Let the sheet render before the print engine snapshots the page.
   requestAnimationFrame(() => requestAnimationFrame(run));
 }

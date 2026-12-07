@@ -32,12 +32,13 @@ const MIME_FROM_EXT: Record<string, string> = {
 };
 
 function dataUrlToBytes(dataUrl: string): { mime: string; bytes: Uint8Array } {
-  const match = /^data:([^;]+);base64,([\s\S]*)$/.exec(dataUrl);
-  if (!match) return { mime: 'application/octet-stream', bytes: new Uint8Array() };
-  const binary = atob(match[2]);
+  const semi = dataUrl.indexOf(';base64,');
+  if (!dataUrl.startsWith('data:') || semi < 5) return { mime: 'application/octet-stream', bytes: new Uint8Array() };
+  const mime = dataUrl.slice(5, semi);
+  const binary = atob(dataUrl.slice(semi + 8));
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return { mime: match[1], bytes };
+  return { mime, bytes };
 }
 
 /** Chunked to avoid blowing the call-stack `String.fromCharCode` hits on a big array. */
@@ -73,6 +74,36 @@ interface AssetManifestEntry {
   reviewExt: string;
 }
 
+interface CachedPackedAsset {
+  thumbUrl: string;
+  reviewUrl: string;
+  thumb: { mime: string; bytes: Uint8Array };
+  review: { mime: string; bytes: Uint8Array };
+  thumbExt: string;
+  reviewExt: string;
+}
+
+const packedAssetCache = new WeakMap<AssetMeta, CachedPackedAsset>();
+
+function getPackedAsset(asset: AssetMeta): CachedPackedAsset {
+  const cached = packedAssetCache.get(asset);
+  if (cached && cached.thumbUrl === asset.thumbUrl && cached.reviewUrl === asset.reviewUrl) {
+    return cached;
+  }
+  const thumb = dataUrlToBytes(asset.thumbUrl);
+  const review = dataUrlToBytes(asset.reviewUrl);
+  const entry: CachedPackedAsset = {
+    thumbUrl: asset.thumbUrl,
+    reviewUrl: asset.reviewUrl,
+    thumb,
+    review,
+    thumbExt: EXT_FROM_MIME[thumb.mime] ?? 'bin',
+    reviewExt: EXT_FROM_MIME[review.mime] ?? 'bin',
+  };
+  packedAssetCache.set(asset, entry);
+  return entry;
+}
+
 /**
  * Split an asset map into zip file entries (real binary images) plus a
  * lightweight manifest to embed in the JSON — shared by the project file and
@@ -87,10 +118,7 @@ function packAssets(assets: TrackerDocument['assets']): {
 
   for (const hash in assets) {
     const asset = assets[hash];
-    const thumb = dataUrlToBytes(asset.thumbUrl);
-    const review = dataUrlToBytes(asset.reviewUrl);
-    const thumbExt = EXT_FROM_MIME[thumb.mime] ?? 'bin';
-    const reviewExt = EXT_FROM_MIME[review.mime] ?? 'bin';
+    const { thumb, review, thumbExt, reviewExt } = getPackedAsset(asset);
     // JPEG and PNG are already compressed — deflating them again costs CPU
     // for no gain, so image entries are stored as-is (level 0).
     // A picture can be thumbnail-only (one shared from another site before
@@ -182,17 +210,22 @@ async function resolvePendingImages(doc: TrackerDocument, pending: PendingImage[
   if (pending.length === 0) return doc;
   const assets: Record<string, AssetMeta> = { ...doc.assets };
   const rows = { ...doc.rows };
-  for (const p of pending) {
-    try {
-      const asset = await importImageDataUrl(p.dataUrl, p.fileName);
-      assets[asset.hash] = asset;
-      const row = rows[p.rowId];
-      if (row) rows[p.rowId] = { ...row, imageHash: asset.hash };
-    } catch {
-      // A corrupt or unreadable embedded image should not fail the whole
-      // import — that row just comes in without a picture.
+  let next = 0;
+  const worker = async () => {
+    while (next < pending.length) {
+      const p = pending[next++];
+      try {
+        const asset = await importImageDataUrl(p.dataUrl, p.fileName);
+        assets[asset.hash] = asset;
+        const row = rows[p.rowId];
+        if (row) rows[p.rowId] = { ...row, imageHash: asset.hash };
+      } catch {
+        // A corrupt or unreadable embedded image should not fail the whole
+        // import — that row just comes in without a picture.
+      }
     }
-  }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, pending.length) }, worker));
   return { ...doc, rows, assets };
 }
 

@@ -144,6 +144,14 @@ for (const dialect of ['token', 'cookie']) {
   check(`${dialect}: a replace is a new version of the same asset`, replaced.ok && after.hits.length === 1 && after.hits[0].id === created.id && after.hits[0].metadata.versionNumber === 2, after.hits);
   check(`${dialect}: …and the download is the new version`, got2.ok && Buffer.from(got2.bytes).equals(Buffer.from(v2)), got2);
 
+  const relayPath = '/PhotoTrack/_relay/Gala "Night" 2026--dev1-1000.ptdelta';
+  const relayCreated = await client.upload(cfg, { assetPath: relayPath, bytes: v2 });
+  const relayFound = await client.findRelayFiles(cfg, path);
+  check(`${dialect}: findRelayFiles finds matching relay files in _relay`, relayFound.ok && relayFound.hits.length === 1 && relayFound.hits[0].id === relayCreated.id, relayFound);
+  const removed = await client.removeFiles(cfg, [relayCreated.id]);
+  const relayAfterRemove = await client.findRelayFiles(cfg, path);
+  check(`${dialect}: removeFiles deletes relay files from _relay`, removed.ok && relayAfterRemove.ok && relayAfterRemove.hits.length === 0, { removed, relayAfterRemove });
+
   const elsewhere = await client.findFile(cfg, '/PhotoTrack/Other.ptdelta');
   check(`${dialect}: another shoot's path finds nothing`, elsewhere.ok && elsewhere.hits.length === 0, elsewhere);
   const foreign = await client.download(cfg, 'https://elsewhere.example/file/F1');

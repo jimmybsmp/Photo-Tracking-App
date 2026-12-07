@@ -170,14 +170,32 @@ export interface PreviewFetch {
   name: string;
 }
 
+/** Map each linked assetId to the rowIds linked to it in a single pass. */
+function buildAssetRowMap(doc: TrackerDocument): Map<string, string[]> {
+  const map = new Map<string, string[]>();
+  for (let i = 0; i < doc.rowIds.length; i++) {
+    const id = doc.rowIds[i];
+    const assetId = doc.rows[id]?.elvisAssetId;
+    if (!assetId) continue;
+    let list = map.get(assetId);
+    if (!list) {
+      list = [];
+      map.set(assetId, list);
+    }
+    list.push(id);
+  }
+  return map;
+}
+
 /**
  * Which linked assets need their preview fetched: those this copy has never
  * fetched, and those whose version in Elvis differs from the one it holds.
  */
 export function planPreviews(doc: TrackerDocument, hits: ElvisHit[]): PreviewFetch[] {
+  const byAsset = buildAssetRowMap(doc);
   const out: PreviewFetch[] = [];
   for (const hit of hits) {
-    if (rowsLinkedTo(doc, hit.id).length === 0) continue;
+    if (!byAsset.has(hit.id)) continue;
     const version = versionOf(hit);
     const held = doc.elvisPreviews[hit.id];
     const url = previewUrlOf(hit);
@@ -202,6 +220,7 @@ const elvisStamp = (hit: ElvisHit): FieldStamp => ({ t: assetModifiedAt(hit), d:
  * same document when nothing changed.
  */
 export function applyPreviews(doc: TrackerDocument, hits: ElvisHit[], fetched: FetchedPreview[]): TrackerDocument {
+  const byAsset = buildAssetRowMap(doc);
   let rows: Record<string, ShotRow> | null = null;
   let assets = doc.assets;
   let elvisPreviews = doc.elvisPreviews;
@@ -212,9 +231,11 @@ export function applyPreviews(doc: TrackerDocument, hits: ElvisHit[], fetched: F
   const current = (id: string) => (rows ?? doc.rows)[id];
 
   for (const hit of hits) {
+    const linkedIds = byAsset.get(hit.id);
+    if (!linkedIds) continue;
     const facts = factsOf(hit);
     const stamp = elvisStamp(hit);
-    for (const id of rowsLinkedTo(doc, hit.id)) {
+    for (const id of linkedIds) {
       let row = current(id);
       for (const [path, value] of [
         ['elvisName', facts.name],
@@ -227,8 +248,10 @@ export function applyPreviews(doc: TrackerDocument, hits: ElvisHit[], fetched: F
   }
 
   for (const preview of fetched) {
+    const linkedIds = byAsset.get(preview.assetId);
+    if (!linkedIds) continue;
     const stamp: FieldStamp = { t: Date.now(), d: 'elvis', u: 'Elvis' };
-    for (const id of rowsLinkedTo(doc, preview.assetId)) {
+    for (const id of linkedIds) {
       const row = current(id);
       if (row.imageHash !== preview.asset.hash) write(id, touchRowField(row, 'imageHash', preview.asset.hash, stamp));
     }

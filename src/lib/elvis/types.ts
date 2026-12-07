@@ -149,3 +149,8 @@ export interface ElvisUpload {
 export interface ElvisUploadResult extends ElvisRequestResult {
   id?: string;
 }
+
+export interface ElvisRemoveResult extends ElvisRequestResult {
+  removed?: number;
+}
+

@@ -33,29 +33,69 @@
   .layout-scroll {
     overflow: visible;
   }
-  .layout-page {
-    margin: 0;
-    padding: 0;
-    min-width: 0;
-    border-radius: 0;
-  }
   .layout-page,
-  .lc-frame,
-  .slot-num,
-  .tile-reject,
-  .layout-slot-unplaced {
-    -webkit-print-color-adjust: exact;
-    print-color-adjust: exact;
-  }
   .sheet-page {
     margin: 0;
     padding: 0;
     width: auto;
     min-width: 0;
     border-radius: 0;
+    border: none;
+    box-shadow: none;
+    background: #fff !important;
+    color: #0f172a !important;
+  }
+  .sheet-header h1,
+  .layout-head h1,
+  .lc-name,
+  .slot-group-title,
+  .sheet-stage-stat b {
+    color: #0f172a !important;
+  }
+  .sheet-summary-side,
+  .sheet-row td,
+  .sheet-row:nth-child(even) td,
+  .sheet-row-main td,
+  .sheet-row-alt td {
+    background: #fff !important;
+    color: #0f172a !important;
+    border-color: #cbd5e1 !important;
+  }
+  .slot-group-row td {
+    background: #f1f5f9 !important;
+    color: #0f172a !important;
+  }
+  .layout-page,
+  .lc-frame,
+  .slot-num,
+  .tile-reject,
+  .layout-slot-unplaced,
+  .select-badge,
+  .select-cell-btn,
+  .lc-role-badge,
+  .shot-type-tag {
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  .lc-actions,
+  .lc-prod-deck,
+  .lc-order-controls {
+    display: none !important;
+  }
+  .layout-slot {
+    grid-template-columns: minmax(145px, 195px) auto 1fr;
   }
   .sheet-table th,
   .stage-cell-done,
+  .stage-pill-done,
+  .stage-pill-current,
+  .stage-pill-done .stage-pill-box,
+  .milestone-badge,
+  .milestone-sq,
+  .milestone-sq-inline,
+  .slot-group-row td,
+  .slot-count-pill,
+  .cross-prop-pill,
   .track-label {
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
@@ -67,11 +107,34 @@
     background: none;
   }
   .cell,
-  .sheet-header-fields input {
+  .sheet-header-field input {
     border: none !important;
     background: transparent !important;
     color: #000 !important;
     appearance: none;
     -webkit-appearance: none;
+    resize: none !important;
+  }
+  .print-only {
+    display: block !important;
+  }
+  .analytics-scroll {
+    overflow: visible;
+  }
+  .analytics-page {
+    padding: 0;
+    background: #fff !important;
+    color: #0f172a !important;
+  }
+  .analytics-page .panel,
+  .analytics-kpi-card,
+  .watchlist-item,
+  .analytics-cat-row,
+  .analytics-table th,
+  .analytics-table td {
+    background: #fff !important;
+    color: #0f172a !important;
+    border-color: #cbd5e1 !important;
+    box-shadow: none !important;
   }
 }

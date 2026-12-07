@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { getIdentity, setIdentity } from '@/lib/identity';
 import type { Role } from '@/state/schema';
+import { useTrackerStore } from '@/state/useTrackerStore';
 import { Modal } from '@/components/ui/Modal';
 
 /**
@@ -14,8 +15,12 @@ export function IdentityDialog({ onDone, required }: { onDone: () => void; requi
   const [role, setRole] = useState<Role>(current?.role ?? 'staff');
 
   const submit = () => {
-    if (!name.trim()) return;
-    setIdentity({ name: name.trim(), role });
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    setIdentity({ name: trimmed, role });
+    if (role === 'staff') {
+      useTrackerStore.getState().registerStaffMember(trimmed);
+    }
     onDone();
   };
 

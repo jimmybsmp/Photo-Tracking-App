@@ -16,14 +16,20 @@ import type { TrackerDocument } from '@/state/schema';
 import { TopBar } from '@/components/shell/TopBar';
 import { IdentityDialog } from '@/components/shell/IdentityDialog';
 import { Toasts } from '@/components/shell/Toasts';
+import { useRetouchers } from '@/components/ui/hooks';
 import { Overview } from '@/components/overview/Overview';
 import { ContactSheet } from '@/components/grid/ContactSheet';
 import { useFileImport } from '@/components/grid/useFileImport';
 import { Inspector } from '@/components/inspector/Inspector';
 import { TrackerSheet } from '@/components/table/TrackerSheet';
 import { LayoutView } from '@/components/layout/LayoutView';
+import { AnalyticsView } from '@/components/analytics/AnalyticsView';
 import { ElvisPanel } from '@/components/elvis/ElvisPanel';
 import { PropertiesDialog } from '@/components/properties/PropertiesDialog';
+import { CompareModal } from '@/components/compare/CompareModal';
+import { QcMarkupModal } from '@/components/modals/QcMarkupModal';
+import { ImportPhotosModal } from '@/components/modals/ImportPhotosModal';
+import { ExecutiveNotificationsHost } from '@/components/shell/ExecutiveNotifications';
 
 /** One autosave scheduler for the app's lifetime. */
 const autosave = debounce((doc: TrackerDocument) => void writeRecovery(doc), 800);
@@ -34,14 +40,34 @@ export default function App() {
   const revision = useTrackerStore((s) => s.revision);
   const [elvisOpen, setElvisOpen] = useState(false);
   const [identityOpen, setIdentityOpen] = useState(() => !getIdentity());
-  const { importFiles } = useFileImport();
+  const [globalDragOver, setGlobalDragOver] = useState(false);
+  const { promptAndImportFiles } = useFileImport();
   const importRef = useRef<HTMLInputElement>(null);
   const propertiesOpen = useUiStore((s) => s.propertiesOpen);
   const closeProperties = useUiStore((s) => s.closeProperties);
-  const modalOpen = elvisOpen || identityOpen || propertiesOpen;
+  const compareOpen = useUiStore((s) => s.compareOpen);
+  const qcMarkupTarget = useUiStore((s) => s.qcMarkupTarget);
+  const notifyExecTarget = useUiStore((s) => s.notifyExecTarget);
+  const notificationDrawerOpen = useUiStore((s) => s.notificationDrawerOpen);
+  const pendingPhotoImport = useUiStore((s) => s.pendingPhotoImport);
+  const modalOpen =
+    elvisOpen ||
+    identityOpen ||
+    propertiesOpen ||
+    compareOpen ||
+    Boolean(qcMarkupTarget) ||
+    Boolean(notifyExecTarget) ||
+    Boolean(pendingPhotoImport) ||
+    notificationDrawerOpen;
 
   useEffect(() => startHistory(), []);
   useEffect(() => startAutoSync(), []);
+  useEffect(() => {
+    const id = getIdentity();
+    if (id?.role === 'staff' && id.name.trim()) {
+      useTrackerStore.getState().registerStaffMember(id.name.trim());
+    }
+  }, []);
 
   // Crash recovery, once at startup. A restored copy stays marked unsaved:
   // it exists only in the recovery store until someone saves it.
@@ -152,14 +178,25 @@ export default function App() {
       if (typing || modalOpen || mod) return;
 
       const store = useTrackerStore.getState();
+      if (e.code === 'Space' && store.doc.rowIds.length > 0 && target.tagName !== 'BUTTON') {
+        e.preventDefault();
+        useUiStore.getState().openCompare();
+        return;
+      }
       if (e.key === 'Escape') {
         if (store.activeRowId) store.openRow(null);
         else store.clearSelection();
         return;
       }
-      if (key === 'n' && store.view !== 'overview') {
+      if (key === 'n' && store.view !== 'overview' && store.view !== 'analytics') {
         e.preventDefault();
-        store.openRow(store.addRow());
+        const props = propertyList(store.doc.properties);
+        const activeProp = useUiStore.getState().activePropertyId;
+        const defaultProp =
+          activeProp && props.some((p) => p.id === activeProp)
+            ? activeProp
+            : props[0]?.id;
+        store.openRow(store.addRow(defaultProp ? { propIds: [defaultProp] } : undefined));
         return;
       }
       const digit = /^Digit([1-5])$/.exec(e.code);
@@ -178,7 +215,29 @@ export default function App() {
   }, [modalOpen]);
 
   return (
-    <div className="app">
+    <div
+      className="app"
+      onDragOver={(e) => {
+        if (modalOpen || view === 'analytics') return;
+        if (e.dataTransfer.types.includes('Files')) {
+          e.preventDefault();
+          if (!globalDragOver) setGlobalDragOver(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target || !e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setGlobalDragOver(false);
+        }
+      }}
+      onDrop={(e) => {
+        setGlobalDragOver(false);
+        if (modalOpen || view === 'analytics') return;
+        if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+          e.preventDefault();
+          promptAndImportFiles(e.dataTransfer.files);
+        }
+      }}
+    >
       <TopBar onOpenElvis={() => setElvisOpen(true)} onEditIdentity={() => setIdentityOpen(true)} />
       <main className="app-main">
         <div className="app-view">
@@ -186,9 +245,16 @@ export default function App() {
           {view === 'shots' && <ContactSheet />}
           {view === 'layout' && <LayoutView />}
           {view === 'sheet' && <TrackerSheet />}
+          {view === 'analytics' && <AnalyticsView />}
         </div>
-        {activeRowId && view !== 'overview' && <Inspector />}
+        {activeRowId && view !== 'overview' && view !== 'analytics' && <Inspector />}
       </main>
+
+      {globalDragOver && (
+        <div className="drop-veil global-drop-veil no-print">
+          Drop photos to add shots &amp; choose property…
+        </div>
+      )}
 
       <input
         ref={importRef}
@@ -197,9 +263,8 @@ export default function App() {
         multiple
         hidden
         onChange={(e) => {
-          if (e.target.files) {
-            void importFiles(e.target.files);
-            useTrackerStore.getState().setView('shots');
+          if (e.target.files && e.target.files.length > 0) {
+            promptAndImportFiles(e.target.files);
           }
           e.target.value = '';
         }}
@@ -208,7 +273,23 @@ export default function App() {
       {elvisOpen && <ElvisPanel onClose={() => setElvisOpen(false)} />}
       {identityOpen && <IdentityDialog required={!getIdentity()} onDone={() => setIdentityOpen(false)} />}
       {propertiesOpen && <PropertiesDialog onClose={closeProperties} />}
+      {compareOpen && <CompareModal />}
+      {qcMarkupTarget && <QcMarkupModal />}
+      <ImportPhotosModal />
+      <ExecutiveNotificationsHost />
+      <RetoucherDatalist />
       <Toasts />
     </div>
+  );
+}
+
+function RetoucherDatalist() {
+  const retouchers = useRetouchers();
+  return (
+    <datalist id="phototrack-retoucher-list">
+      {retouchers.map((name) => (
+        <option key={name} value={name} />
+      ))}
+    </datalist>
   );
 }

@@ -22,6 +22,7 @@ import type {
   ElvisIdsResult,
   ElvisImageResult,
   ElvisLookupResult,
+  ElvisRemoveResult,
   ElvisTestResult,
   ElvisUpload,
   ElvisUploadResult,
@@ -93,6 +94,10 @@ export interface DesktopBridge {
   elvisFetchImage(config: ElvisConfig, url: string): Promise<ElvisImageResult>;
   /** Every asset at exactly this path — the shared tracking file. */
   elvisFindFile(config: ElvisConfig, assetPath: string): Promise<ElvisFindResult>;
+  /** Temporary relay delta files inside `<folder>/_relay/` for accounts that cannot replace files in-place. */
+  elvisFindRelayFiles?(config: ElvisConfig, assetPath: string): Promise<ElvisFindResult>;
+  /** Delete absorbed temporary relay `.ptdelta` files from Elvis. */
+  elvisRemoveFiles?(config: ElvisConfig, ids: string[]): Promise<ElvisRemoveResult>;
   /** Any file, from the configured server only. */
   elvisDownload(config: ElvisConfig, url: string): Promise<ElvisFileResult>;
   /** A new asset at a path, or a new version of an existing one. */

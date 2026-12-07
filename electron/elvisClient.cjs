@@ -424,6 +424,59 @@ function createElvisClient(transport) {
   }
 
   /**
+   * Every temporary relay delta file for `assetPath` inside `<folder>/_relay/`.
+   * Used when a remote account can upload new files (`/create`) but is blocked
+   * by Elvis permissions or a firewall from replacing the main `.ptdelta` file
+   * in-place (`/update`).
+   */
+  async function findRelayFiles(config, assetPath) {
+    const path = String(assetPath || '').trim();
+    const slash = path.lastIndexOf('/');
+    if (slash < 0 || slash === path.length - 1) {
+      return { ok: false, stage: 'file', error: `"${path}" is not a full path like /PhotoTrack/Gala.ptdelta` };
+    }
+    const folder = path.slice(0, slash) || '/';
+    const fileName = path.slice(slash + 1);
+    const stem = fileName.replace(/\.ptdelta$/i, '').toLowerCase();
+    const relayFolder = `${folder === '/' ? '' : folder}/_relay`;
+    const prefix = `${stem}--`;
+    const found = await search(config, { q: `folderPath:${quoteQuery(relayFolder)}`, limit: 2000 });
+    if (!found.ok) return found;
+    const nameOf = (hit) => {
+      const m = hit.metadata || {};
+      return String(m.filename || m.name || hit.name || '');
+    };
+    const hits = found.hits
+      .filter((hit) => {
+        const n = nameOf(hit).toLowerCase();
+        return n.startsWith(prefix) && n.endsWith('.ptdelta');
+      })
+      .sort((a, b) => nameOf(a).localeCompare(nameOf(b)) || a.id.localeCompare(b.id));
+    return { ok: true, url: found.url, hits };
+  }
+
+  /**
+   * Delete absorbed temporary relay `.ptdelta` files from Elvis (`POST /services/remove`).
+   * Never called on photo assets.
+   */
+  async function removeFiles(config, ids) {
+    const unique = [...new Set((ids || []).filter((id) => typeof id === 'string' && id.trim()))];
+    if (unique.length === 0) return { ok: true, removed: 0 };
+    const resolved = resolveBase(config.endpoint);
+    if (!resolved.ok) return { ok: false, stage: 'address', error: resolved.error };
+    const result = await authed('remove', resolved.base, config, '/remove', {
+      method: 'POST',
+      params: { ids: unique.join(',') },
+    });
+    if (!result.ok) return result;
+    const processed =
+      result.body && typeof result.body.processedCount === 'number'
+        ? result.body.processedCount
+        : unique.length;
+    return { ok: true, url: result.url, status: result.status, removed: processed };
+  }
+
+  /**
    * Put a file into Elvis: a new asset at `assetPath`, or — given `id` — a
    * new version of that asset. Returns the asset id either way.
    */
@@ -495,7 +548,12 @@ function createElvisClient(transport) {
     const found = await search(config, { q: `folderPath:${quoteQuery(f)}`, limit: 2000 });
     if (!found.ok) return found;
     const hits = found.hits
-      .filter((hit) => /\.ptdelta$/i.test(String(hit.name || '')) && !/\.photos\.ptdelta$/i.test(String(hit.name || '')))
+      .filter(
+        (hit) =>
+          /\.ptdelta$/i.test(String(hit.name || '')) &&
+          !/\.photos\.ptdelta$/i.test(String(hit.name || '')) &&
+          !/--[A-Za-z0-9_-]+-\d+\.ptdelta$/i.test(String(hit.name || '')),
+      )
       .sort((a, b) => String(a.name).localeCompare(String(b.name)));
     return { ok: true, hits };
   }
@@ -538,7 +596,7 @@ function createElvisClient(transport) {
     sessions.clear();
   }
 
-  return { test, search, lookup, assetsById, listFiles, fetchImage, download, findFile, upload, forget };
+  return { test, search, lookup, assetsById, listFiles, fetchImage, download, findFile, findRelayFiles, removeFiles, upload, forget };
 }
 
 module.exports = { createElvisClient, resolveBase, parseAssetRef };

@@ -470,6 +470,8 @@ ipcMain.handle('elvis:assetsById', async (_event, config, ids) => elvis.assetsBy
 ipcMain.handle('elvis:listFiles', async (_event, config, folder) => elvis.listFiles(config, folder));
 ipcMain.handle('elvis:fetchImage', async (_event, config, url) => elvis.fetchImage(config, url));
 ipcMain.handle('elvis:findFile', async (_event, config, assetPath) => elvis.findFile(config, assetPath));
+ipcMain.handle('elvis:findRelayFiles', async (_event, config, assetPath) => elvis.findRelayFiles(config, assetPath));
+ipcMain.handle('elvis:removeFiles', async (_event, config, ids) => elvis.removeFiles(config, ids));
 ipcMain.handle('elvis:download', async (_event, config, url) => elvis.download(config, url));
 ipcMain.handle('elvis:upload', async (_event, config, file) => elvis.upload(config, file));
 

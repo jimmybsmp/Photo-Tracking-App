@@ -14,13 +14,71 @@ import {
 } from '@/lib/fileActions';
 import { useIdentity } from '@/components/ui/hooks';
 import { useUiStore } from '@/state/ui';
+import { toast } from '@/lib/toast';
 import { SyncChip } from './SyncChip';
+import { NotificationBellButton } from './ExecutiveNotifications';
+
+const CHUNK_BYTES = 8 * 1024 * 1024; // 8 MB per chunk to stay well below proxy limits
+
+async function downloadReleaseFile(
+  fileName: string,
+  mimeType: string,
+  onProgress: (label: string | null) => void,
+) {
+  try {
+    onProgress(`Preparing ${fileName} (building if needed)…`);
+    const infoRes = await fetch(`./api/release-info?name=${encodeURIComponent(fileName)}`);
+    if (!infoRes.ok) {
+      const errBody = await infoRes.json().catch(() => ({}));
+      throw new Error((errBody as { error?: string }).error || `Could not prepare ${fileName} (${infoRes.status})`);
+    }
+    const { size } = (await infoRes.json()) as { name: string; size: number };
+    if (!size || size < 1024) throw new Error('Release file is empty or missing.');
+
+    const chunks: BlobPart[] = [];
+    let received = 0;
+
+    while (received < size) {
+      const end = Math.min(size, received + CHUNK_BYTES);
+      const pct = Math.round((received / size) * 100);
+      const mbDone = (received / (1024 * 1024)).toFixed(0);
+      const mbTotal = (size / (1024 * 1024)).toFixed(0);
+      onProgress(`Downloading ${mbDone}/${mbTotal} MB (${pct}%)…`);
+
+      const sliceRes = await fetch(
+        `./api/release-slice?name=${encodeURIComponent(fileName)}&start=${received}&end=${end}`,
+      );
+      if (!sliceRes.ok) throw new Error(`Download interrupted at ${mbDone} MB (${sliceRes.status})`);
+      const buf = await sliceRes.arrayBuffer();
+      if (buf.byteLength === 0) throw new Error('Received empty chunk from server.');
+      chunks.push(buf);
+      received += buf.byteLength;
+    }
+
+    onProgress('Saving file…');
+    const blob = new Blob(chunks, { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30_000);
+    toast(`Downloaded ${fileName} (${(size / (1024 * 1024)).toFixed(1)} MB)`, 'good', 5000);
+  } catch (err) {
+    toast(err instanceof Error ? err.message : 'Download failed', 'bad', 6000);
+  } finally {
+    onProgress(null);
+  }
+}
 
 const VIEWS: Array<{ id: ViewMode; label: string }> = [
   { id: 'overview', label: 'Overview' },
   { id: 'shots', label: 'Shots' },
   { id: 'layout', label: 'Layout' },
   { id: 'sheet', label: 'Sheet' },
+  { id: 'analytics', label: 'Analytics' },
 ];
 
 export function TopBar({ onOpenElvis, onEditIdentity }: { onOpenElvis: () => void; onEditIdentity: () => void }) {
@@ -31,11 +89,13 @@ export function TopBar({ onOpenElvis, onEditIdentity }: { onOpenElvis: () => voi
   const path = useTrackerStore((s) => s.currentPath);
   const { undo: canUndo, redo: canRedo } = useHistoryFlags();
   const identity = useIdentity();
+  const [dlStatus, setDlStatus] = useState<string | null>(null);
 
   return (
     <header className="topbar no-print">
       <div className="topbar-left">
-        <FileMenu />
+        <FileMenu dlStatus={dlStatus} onDownload={setDlStatus} />
+        {dlStatus && <span className="sync-chip sync-busy">{dlStatus}</span>}
         <div className="topbar-title">
           <span className="topbar-event">{event || 'Untitled shoot'}</span>
           <span className="topbar-file">
@@ -66,6 +126,7 @@ export function TopBar({ onOpenElvis, onEditIdentity }: { onOpenElvis: () => voi
         <button className="icon-btn" onClick={redo} disabled={!canRedo} title="Redo (⇧⌘Z)">
           ↷
         </button>
+        <NotificationBellButton />
         <SyncChip onClick={onOpenElvis} />
         <button className="user-chip" onClick={onEditIdentity} title="Change your name or role">
           <span className="user-avatar">{(identity?.name || '?').slice(0, 1).toUpperCase()}</span>
@@ -77,7 +138,7 @@ export function TopBar({ onOpenElvis, onEditIdentity }: { onOpenElvis: () => voi
   );
 }
 
-function FileMenu() {
+function FileMenu({ dlStatus, onDownload }: { dlStatus: string | null; onDownload: (s: string | null) => void }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
 
@@ -90,9 +151,10 @@ function FileMenu() {
     return () => window.removeEventListener('mousedown', close);
   }, [open]);
 
-  const item = (label: string, run: () => unknown, hint?: string) => (
+  const item = (label: string, run: () => unknown, hint?: string, disabled?: boolean) => (
     <button
       className="menu-item"
+      disabled={disabled}
       onClick={() => {
         setOpen(false);
         void run();
@@ -122,6 +184,29 @@ function FileMenu() {
           <div className="menu-sep" />
           {item('Print sheet or layout…', printAction, '⌘P')}
           {isDesktop() && item('Export sheet or layout as PDF…', exportPdfAction)}
+          {!isDesktop() && (
+            <>
+              <div className="menu-sep" />
+              {item(
+                'Download Mac App (Apple Silicon)',
+                () => downloadReleaseFile('PhotoTrack-0.7.0-arm64-mac.zip', 'application/zip', onDownload),
+                '81 MB .zip',
+                Boolean(dlStatus),
+              )}
+              {item(
+                'Download Mac App (Intel)',
+                () => downloadReleaseFile('PhotoTrack-0.7.0-mac.zip', 'application/zip', onDownload),
+                '85 MB .zip',
+                Boolean(dlStatus),
+              )}
+              {item(
+                'Download Standalone HTML',
+                () => downloadReleaseFile('PhotoTrack-Standalone.html', 'text/html', onDownload),
+                '580 KB .html',
+                Boolean(dlStatus),
+              )}
+            </>
+          )}
         </div>
       )}
     </div>

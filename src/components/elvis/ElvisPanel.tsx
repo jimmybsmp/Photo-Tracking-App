@@ -208,6 +208,8 @@ function SharedStatus({ path }: { path: string }) {
   const error = useSyncStore((s) => s.lastError);
   const fileVersion = useSyncStore((s) => (s.sharedFile?.path === path ? s.sharedFile.version : null));
   const copies = useSyncStore((s) => (s.sharedFile?.path === path ? s.sharedFile.copies : 0));
+  const usingRelay = useSyncStore((s) => (s.sharedFile?.path === path ? Boolean(s.sharedFile.usingRelay) : false));
+  const relayCount = useSyncStore((s) => (s.sharedFile?.path === path ? (s.sharedFile.relayCount ?? 0) : 0));
   useNow(15_000);
 
   const tone = status === 'error' ? 'bad' : status === 'syncing' ? 'busy' : 'ok';
@@ -231,7 +233,21 @@ function SharedStatus({ path }: { path: string }) {
       <p className="small">
         Shared through <code>{path}</code>
         {fileVersion ? <span className="muted"> · version {fileVersion}</span> : null}
+        {usingRelay ? <span className="muted"> · Relay mode</span> : null}
       </p>
+      {usingRelay && (
+        <p className="notice small">
+          <strong>Relay mode active:</strong> this connection can't replace files directly in Elvis, so your updates are
+          published to the <code>_relay</code> subfolder. Every site sees your changes right away, and any computer with
+          replace access automatically folds them into the main file and cleans up the temp file.
+        </p>
+      )}
+      {!usingRelay && relayCount > 0 && (
+        <p className="notice small">
+          {relayCount} remote relay {relayCount === 1 ? 'update is' : 'updates are'} merged from <code>_relay</code> and
+          will be folded into the main file automatically.
+        </p>
+      )}
       {copies > 1 && (
         <p className="notice small">
           There are {copies} files at this path in Elvis (two sites started sharing at the same moment). PhotoTrack reads

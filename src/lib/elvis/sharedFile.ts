@@ -53,6 +53,37 @@ export function trackingPathProblem(path: string): string | null {
 /** The companion file holding thumbnails of shots not in Elvis yet. */
 export const photosPathFor = (path: string) => path.trim().replace(TRACKING_EXT, '.photos.ptdelta');
 
+const safeDeviceTag = (deviceId = getDeviceId()) =>
+  String(deviceId || 'site')
+    .replace(/[^A-Za-z0-9_-]/g, '')
+    .slice(0, 12) || 'site';
+
+/**
+ * Path for a temporary relay delta file inside `<folder>/_relay/` when an
+ * account (e.g. a remote Executive behind a firewall) can upload new files
+ * (`/create`) but is blocked from replacing the main `.ptdelta` file (`/update`).
+ */
+export function relayPathFor(path: string, deviceId = getDeviceId(), timestamp = Date.now()): string {
+  const p = path.trim();
+  const slash = p.lastIndexOf('/');
+  const folder = slash > 0 ? p.slice(0, slash) : TRACKING_FOLDER;
+  const fileName = slash >= 0 ? p.slice(slash + 1) : p;
+  const stem = fileName.replace(TRACKING_EXT, '');
+  const tag = safeDeviceTag(deviceId);
+  return `${folder}/_relay/${stem}--${tag}-${timestamp}.ptdelta`;
+}
+
+/** Did this device create the given relay file? */
+export function isOwnRelayFile(
+  hit: { name?: string; metadata?: Record<string, unknown> },
+  deviceId = getDeviceId(),
+): boolean {
+  const m = hit.metadata ?? {};
+  const rawName = String(m.filename ?? m.name ?? hit.name ?? '').toLowerCase();
+  const tag = safeDeviceTag(deviceId).toLowerCase();
+  return rawName.includes(`--${tag}-`);
+}
+
 /** A row as it goes into the file: no picture reference for a shot linked to Elvis. */
 function forFile(row: ShotRow): ShotRow {
   if (!row.elvisAssetId || !row.imageHash) return row;
@@ -68,12 +99,17 @@ export function sharedPayload(doc: TrackerDocument): DeltaFile {
   return { ...delta, rows, assets: {} };
 }
 
-/** The pictures only this project has: shots not linked to Elvis. */
+/** The pictures only this project has: shots not linked to Elvis, plus any QC reject reference JPEGs. */
 function unlinkedImageHashes(doc: TrackerDocument): string[] {
   const hashes = new Set<string>();
   for (const id of doc.rowIds) {
     const row = doc.rows[id];
-    if (row && !row.elvisAssetId && row.imageHash && doc.assets[row.imageHash]) hashes.add(row.imageHash);
+    if (!row) continue;
+    if (!row.elvisAssetId && row.imageHash && doc.assets[row.imageHash]) hashes.add(row.imageHash);
+    for (const side in row.tracks) {
+      const refHash = row.tracks[side]?.qcRejectRefHash;
+      if (refHash && doc.assets[refHash]) hashes.add(refHash);
+    }
   }
   return [...hashes];
 }
@@ -100,9 +136,9 @@ export function photosPayload(doc: TrackerDocument): DeltaFile {
 }
 
 /**
- * Merge every copy of the file into the project. Normally one copy; two only
- * if two sites created the file in the same instant — then both are read,
- * so neither one's work is stranded.
+ * Merge every copy of the file into the project. Normally one copy; more
+ * when two sites created the file in the same instant or when a remote site
+ * published updates into `_relay/` — all are read and merged by field stamp.
  */
 export function mergeShared(doc: TrackerDocument, copies: DeltaFile[]): { doc: TrackerDocument; summary: MergeSummary } {
   const summary = emptySummary();
@@ -117,6 +153,7 @@ export function mergeShared(doc: TrackerDocument, copies: DeltaFile[]): { doc: T
     summary.commentsChanged += result.summary.commentsChanged;
     summary.headerChanged = summary.headerChanged || result.summary.headerChanged;
     summary.propertiesChanged += result.summary.propertiesChanged;
+    summary.notificationsChanged += result.summary.notificationsChanged;
   }
   return { doc: summaryChanged(summary) ? next : doc, summary };
 }
@@ -126,7 +163,16 @@ export function mergeShared(doc: TrackerDocument, copies: DeltaFile[]): { doc: T
  * for shots it has, and never over a full-size picture it already holds.
  */
 export function mergePhotos(doc: TrackerDocument, copies: DeltaFile[]): { doc: TrackerDocument; added: number } {
-  const wanted = new Set(doc.rowIds.map((id) => doc.rows[id]?.imageHash).filter((h): h is string => Boolean(h)));
+  const wanted = new Set<string>();
+  for (const id of doc.rowIds) {
+    const row = doc.rows[id];
+    if (!row) continue;
+    if (row.imageHash) wanted.add(row.imageHash);
+    for (const side in row.tracks) {
+      const refHash = row.tracks[side]?.qcRejectRefHash;
+      if (refHash) wanted.add(refHash);
+    }
+  }
   let assets: Record<string, AssetMeta> | null = null;
   let added = 0;
   for (const copy of copies) {
@@ -146,11 +192,31 @@ export function mergePhotos(doc: TrackerDocument, copies: DeltaFile[]): { doc: T
  * the same question, by the same rules, every other site asks. `null` means
  * there is no file yet.
  */
-export function fileNeedsUpdate(doc: TrackerDocument, current: DeltaFile | null): boolean {
-  const payload = sharedPayload(doc);
+export function fileNeedsUpdate(
+  doc: TrackerDocument,
+  current: DeltaFile | null,
+  precomputedPayload?: DeltaFile,
+): boolean {
+  const payload = precomputedPayload ?? sharedPayload(doc);
   if (!current) return Object.keys(payload.rows).length > 0 || payload.headerTime !== null;
   const asFile = mergeDelta(emptyDocument(), current).doc;
   return summaryChanged(mergeDelta(asFile, payload).summary);
+}
+
+/**
+ * Does the combined set of files (primary + any `_relay` files) lack anything
+ * this site has? Used by a remote site in Relay Mode so it only uploads a new
+ * relay file when it actually has new changes not yet in `_relay`.
+ */
+export function stateNeedsUpdate(
+  doc: TrackerDocument,
+  copies: DeltaFile[],
+  precomputedPayload?: DeltaFile,
+): boolean {
+  const payload = precomputedPayload ?? sharedPayload(doc);
+  if (copies.length === 0) return fileNeedsUpdate(doc, null, payload);
+  const combined = mergeShared(emptyDocument(), copies).doc;
+  return summaryChanged(mergeDelta(combined, payload).summary);
 }
 
 /** Does the photos file lack a thumbnail of a shot only this site can see? */
@@ -159,3 +225,11 @@ export function photosNeedUpdate(doc: TrackerDocument, current: DeltaFile | null
   if (!current) return needed.length > 0;
   return needed.some((hash) => !current.assets[hash]);
 }
+
+/** Does the combined set of photos files (primary + any `_relay` files) lack a thumbnail this site has? */
+export function photosStateNeedsUpdate(doc: TrackerDocument, copies: DeltaFile[]): boolean {
+  const needed = unlinkedImageHashes(doc);
+  if (needed.length === 0) return false;
+  return needed.some((hash) => !copies.some((c) => Boolean(c.assets[hash])));
+}
+

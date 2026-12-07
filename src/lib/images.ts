@@ -40,29 +40,81 @@ function readAsArrayBuffer(file: File | Blob): Promise<ArrayBuffer> {
   });
 }
 
-function loadImageEl(dataUrl: string): Promise<HTMLImageElement> {
+function loadImageEl(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const image = new Image();
+    image.decoding = 'async';
     image.onload = () => resolve(image);
     image.onerror = () => reject(new Error('Could not decode the image'));
-    image.src = dataUrl;
+    image.src = src;
   });
 }
 
-function resize(image: HTMLImageElement, maxEdge: number, quality: number, keepAlpha: boolean): string {
-  const longest = Math.max(image.naturalWidth, image.naturalHeight);
+function releaseImage(image: HTMLImageElement): void {
+  try {
+    image.onload = null;
+    image.onerror = null;
+    image.src = '';
+  } catch {
+    // Ignore cleanup errors in non-DOM test environments
+  }
+}
+
+function releaseCanvas(canvas: HTMLCanvasElement): void {
+  try {
+    canvas.width = 0;
+    canvas.height = 0;
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
+function loadImageBlob(blob: Blob): Promise<HTMLImageElement> {
+  if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+    const objectUrl = URL.createObjectURL(blob);
+    return loadImageEl(objectUrl).finally(() => URL.revokeObjectURL(objectUrl));
+  }
+  return readAsDataUrl(blob).then(loadImageEl);
+}
+
+function resize(image: CanvasImageSource, srcWidth: number, srcHeight: number, maxEdge: number, quality: number, keepAlpha: boolean): { dataUrl: string; canvas: HTMLCanvasElement } {
+  const longest = Math.max(srcWidth, srcHeight);
   const scale = longest > maxEdge ? maxEdge / longest : 1;
-  const width = Math.max(1, Math.round(image.naturalWidth * scale));
-  const height = Math.max(1, Math.round(image.naturalHeight * scale));
+  const width = Math.max(1, Math.round(srcWidth * scale));
+  const height = Math.max(1, Math.round(srcHeight * scale));
 
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext('2d');
-  if (!ctx) return image.src;
+  if (!ctx) return { dataUrl: '', canvas };
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(image, 0, 0, width, height);
-  return keepAlpha ? canvas.toDataURL('image/png') : canvas.toDataURL('image/jpeg', quality);
+  const dataUrl = keepAlpha ? canvas.toDataURL('image/png') : canvas.toDataURL('image/jpeg', quality);
+  return { dataUrl, canvas };
+}
+
+function generateSizes(image: HTMLImageElement, keepAlpha: boolean): { reviewUrl: string; thumbUrl: string } {
+  const w = image.naturalWidth;
+  const h = image.naturalHeight;
+  const review = resize(image, w, h, REVIEW_EDGE, REVIEW_QUALITY, keepAlpha);
+  let thumbDataUrl = '';
+  try {
+    // Downscale thumbnail from the already-scaled review canvas when review is smaller than original,
+    // saving full-resolution pixel sampling on large camera files.
+    const thumbSource = review.canvas.width > 0 ? review.canvas : image;
+    const thumbW = review.canvas.width > 0 ? review.canvas.width : w;
+    const thumbH = review.canvas.height > 0 ? review.canvas.height : h;
+    const thumb = resize(thumbSource, thumbW, thumbH, THUMB_EDGE, THUMB_QUALITY, keepAlpha);
+    try {
+      thumbDataUrl = thumb.dataUrl;
+    } finally {
+      releaseCanvas(thumb.canvas);
+    }
+  } finally {
+    releaseCanvas(review.canvas);
+  }
+  return { reviewUrl: review.dataUrl || image.src, thumbUrl: thumbDataUrl || image.src };
 }
 
 function dataUrlBytes(dataUrl: string): number {
@@ -76,25 +128,34 @@ function dataUrlBytes(dataUrl: string): number {
  * caller decides what to do when the hash already exists in the document
  * (nothing; the row just points at the existing entry).
  */
-export async function importImageFile(file: File): Promise<AssetMeta> {
-  const buffer = await readAsArrayBuffer(file);
+export async function importImageFile(
+  file: File,
+  existingAssets?: Record<string, AssetMeta>,
+): Promise<AssetMeta> {
+  const buffer = typeof file.arrayBuffer === 'function' ? await file.arrayBuffer() : await readAsArrayBuffer(file);
   const hash = await hashBytes(buffer);
-  const original = await readAsDataUrl(new Blob([buffer], { type: file.type }));
-  const image = await loadImageEl(original);
-  const keepAlpha = file.type === 'image/png' || file.type === 'image/webp';
+  const existing = existingAssets?.[hash];
+  if (existing && existing.thumbUrl && existing.reviewUrl) {
+    return { ...existing, fileName: existing.fileName || file.name };
+  }
 
-  const reviewUrl = resize(image, REVIEW_EDGE, REVIEW_QUALITY, keepAlpha);
-  const thumbUrl = resize(image, THUMB_EDGE, THUMB_QUALITY, keepAlpha);
+  const image = await loadImageBlob(file);
+  try {
+    const keepAlpha = file.type === 'image/png' || file.type === 'image/webp';
+    const { reviewUrl, thumbUrl } = generateSizes(image, keepAlpha);
 
-  return {
-    hash,
-    thumbUrl,
-    reviewUrl,
-    width: image.naturalWidth,
-    height: image.naturalHeight,
-    fileName: file.name,
-    bytes: dataUrlBytes(thumbUrl) + dataUrlBytes(reviewUrl),
-  };
+    return {
+      hash,
+      thumbUrl,
+      reviewUrl,
+      width: image.naturalWidth,
+      height: image.naturalHeight,
+      fileName: file.name,
+      bytes: dataUrlBytes(thumbUrl) + dataUrlBytes(reviewUrl),
+    };
+  } finally {
+    releaseImage(image);
+  }
 }
 
 /**
@@ -102,23 +163,36 @@ export async function importImageFile(file: File): Promise<AssetMeta> {
  * from Elvis. Hashing the bytes means every site that pulls the same asset
  * ends up with the same asset key.
  */
-export async function importImageBytes(bytes: Uint8Array, mime: string, fileName: string): Promise<AssetMeta> {
+export async function importImageBytes(
+  bytes: Uint8Array,
+  mime: string,
+  fileName: string,
+  existingAssets?: Record<string, AssetMeta>,
+): Promise<AssetMeta> {
   const buffer = bytes.slice().buffer as ArrayBuffer;
   const hash = await hashBytes(buffer);
-  const original = await readAsDataUrl(new Blob([buffer], { type: mime }));
-  const image = await loadImageEl(original);
-  const keepAlpha = mime === 'image/png' || mime === 'image/webp';
-  const reviewUrl = resize(image, REVIEW_EDGE, REVIEW_QUALITY, keepAlpha);
-  const thumbUrl = resize(image, THUMB_EDGE, THUMB_QUALITY, keepAlpha);
-  return {
-    hash,
-    thumbUrl,
-    reviewUrl,
-    width: image.naturalWidth,
-    height: image.naturalHeight,
-    fileName,
-    bytes: dataUrlBytes(thumbUrl) + dataUrlBytes(reviewUrl),
-  };
+  const existing = existingAssets?.[hash];
+  if (existing && existing.thumbUrl && existing.reviewUrl) {
+    return { ...existing, fileName: existing.fileName || fileName };
+  }
+
+  const blob = new Blob([buffer], { type: mime });
+  const image = await loadImageBlob(blob);
+  try {
+    const keepAlpha = mime === 'image/png' || mime === 'image/webp';
+    const { reviewUrl, thumbUrl } = generateSizes(image, keepAlpha);
+    return {
+      hash,
+      thumbUrl,
+      reviewUrl,
+      width: image.naturalWidth,
+      height: image.naturalHeight,
+      fileName,
+      bytes: dataUrlBytes(thumbUrl) + dataUrlBytes(reviewUrl),
+    };
+  } finally {
+    releaseImage(image);
+  }
 }
 
 /**
@@ -136,20 +210,22 @@ export async function importImageDataUrl(dataUrl: string, fileName: string): Pro
 
   const hash = await hashBytes(bytes.buffer);
   const image = await loadImageEl(dataUrl);
-  const keepAlpha = mime === 'image/png' || mime === 'image/webp';
+  try {
+    const keepAlpha = mime === 'image/png' || mime === 'image/webp';
+    const { reviewUrl, thumbUrl } = generateSizes(image, keepAlpha);
 
-  const reviewUrl = resize(image, REVIEW_EDGE, REVIEW_QUALITY, keepAlpha);
-  const thumbUrl = resize(image, THUMB_EDGE, THUMB_QUALITY, keepAlpha);
-
-  return {
-    hash,
-    thumbUrl,
-    reviewUrl,
-    width: image.naturalWidth,
-    height: image.naturalHeight,
-    fileName,
-    bytes: dataUrlBytes(thumbUrl) + dataUrlBytes(reviewUrl),
-  };
+    return {
+      hash,
+      thumbUrl,
+      reviewUrl,
+      width: image.naturalWidth,
+      height: image.naturalHeight,
+      fileName,
+      bytes: dataUrlBytes(thumbUrl) + dataUrlBytes(reviewUrl),
+    };
+  } finally {
+    releaseImage(image);
+  }
 }
 
 /**

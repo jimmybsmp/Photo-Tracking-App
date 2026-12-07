@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { getIdentity, onIdentityChange, type Identity } from '@/lib/identity';
 import { propertyList } from '@/state/properties';
+import { knownRetouchers } from '@/state/selectors';
 import { useTrackerStore } from '@/state/useTrackerStore';
 import type { PropertyDef } from '@/state/schema';
 
@@ -17,6 +18,14 @@ export function useIdentity(): Identity | null {
   return identity;
 }
 
+/** All known production staff / retouchers in the project, including signed-in staff and assigned retouchers. */
+export function useRetouchers(): string[] {
+  const doc = useTrackerStore((s) => s.doc);
+  const revision = useTrackerStore((s) => s.revision);
+  const identity = useIdentity();
+  return useMemo(() => knownRetouchers(doc, identity), [doc, revision, identity]);
+}
+
 /** Re-render on an interval — for "3 min ago" labels that should stay true. */
 export function useNow(ms = 30_000): number {
   const [now, setNow] = useState(Date.now);
@@ -26,3 +35,4 @@ export function useNow(ms = 30_000): number {
   }, [ms]);
   return now;
 }
+

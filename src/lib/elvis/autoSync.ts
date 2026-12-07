@@ -1,7 +1,8 @@
 import { create } from 'zustand';
 import { desktop, type DesktopBridge } from '@/lib/desktop';
+import { getDeviceId } from '@/lib/deviceId';
 import { importImageBytes } from '@/lib/images';
-import { stampNow } from '@/lib/identity';
+import { currentUserName, stampNow } from '@/lib/identity';
 import { emptySummary, summaryChanged, type DeltaFile, type MergeSummary } from '@/lib/delta';
 import { packDelta, unpackDelta } from '@/lib/projectFiles';
 import { useTrackerStore } from '@/state/useTrackerStore';
@@ -19,12 +20,16 @@ import {
 } from './link';
 import {
   fileNeedsUpdate,
+  isOwnRelayFile,
   mergePhotos,
   mergeShared,
   photosNeedUpdate,
   photosPathFor,
   photosPayload,
+  photosStateNeedsUpdate,
+  relayPathFor,
   sharedPayload,
+  stateNeedsUpdate,
   trackingPathProblem,
 } from './sharedFile';
 import {
@@ -39,13 +44,19 @@ import {
   type ElvisTestResult,
 } from './types';
 
+const useStore = useTrackerStore;
+
 /**
  * Elvis sync — the I/O around the rules in `sharedFile.ts` and `link.ts`.
  *
  * A cycle does two things, and only these:
  *   1. If the project is shared (`doc.elvisFile`), download the shared file
- *      and its photos companion, merge them, and check in a new version of
- *      either only if this site has something it lacks.
+ *      and its photos companion (plus any pending relay updates in `_relay/`),
+ *      merge them, and check in a new version of either only if this site has
+ *      something it lacks. If this account cannot replace existing files in
+ *      Elvis (e.g. a remote firewall rule blocking `/services/update`), it
+ *      publishes a temporary relay file into `_relay/`, which full-access
+ *      sites automatically fold into the main file and delete.
  *   2. For every shot linked to an Elvis asset, ask Elvis — by id, for just
  *      those assets — whether a new version was checked in, and fetch the
  *      new preview if so. Nothing else in Elvis is ever looked at.
@@ -73,7 +84,14 @@ interface SyncState {
   /** Linked asset ids Elvis no longer returns — deleted, or out of this account's reach. */
   missing: string[];
   /** The shared file as last seen. */
-  sharedFile: { path: string; id: string; version: number | null; copies: number } | null;
+  sharedFile: {
+    path: string;
+    id: string;
+    version: number | null;
+    copies: number;
+    relayCount?: number;
+    usingRelay?: boolean;
+  } | null;
 }
 
 export const useSyncStore = create<SyncState>(() => ({
@@ -91,7 +109,8 @@ export const useSyncStore = create<SyncState>(() => ({
 export const io = { importImageBytes };
 
 const EDIT_DEBOUNCE_MS = 4000;
-const IMAGE_CONCURRENCY = 4;
+const IMAGE_CONCURRENCY = 2;
+const MAX_DOWNLOAD_CACHE = 24;
 /** A new version's preview can lag its check-in; keep re-fetching it this long. */
 const PREVIEW_SETTLE_MS = 10 * 60_000;
 /** A file this app just created may take a moment to show up in searches. */
@@ -148,6 +167,7 @@ function addSummary(into: MergeSummary, from: MergeSummary) {
   into.commentsChanged += from.commentsChanged;
   into.headerChanged = into.headerChanged || from.headerChanged;
   into.propertiesChanged += from.propertiesChanged;
+  into.notificationsChanged += from.notificationsChanged;
 }
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
@@ -174,7 +194,7 @@ export async function syncNow(): Promise<void> {
 async function cycle(): Promise<void> {
   const bridge = desktop();
   const { config } = useSyncStore.getState();
-  const doc = useTrackerStore.getState().doc;
+  const doc = useStore.getState().doc;
   if (!bridge || !isConfigured(config) || !hasWork(doc)) {
     useSyncStore.setState({ status: restingStatus(), missing: hasWork(doc) ? useSyncStore.getState().missing : [] });
     return;
@@ -191,7 +211,8 @@ async function cycle(): Promise<void> {
       const shared = await syncSharedFile(bridge, config, project);
       addSummary(summary, shared.summary);
       if (shared.photosAdded) notes.push(plural(shared.photosAdded, 'photo') + ' from other sites');
-      if (shared.wrote) notes.push('shared file updated');
+      if (shared.wrote) notes.push(shared.usedRelay ? 'published via relay' : 'shared file updated');
+      else if (shared.relaysCleaned > 0) notes.push('relay folded into shared file');
       problem = shared.error;
     }
 
@@ -220,8 +241,23 @@ async function cycle(): Promise<void> {
 
 /** The last download of each copy, so an unchanged version isn't fetched every minute. */
 const downloaded = new Map<string, { version: string; delta: DeltaFile }>();
+
+function cacheDownloaded(id: string, version: string, delta: DeltaFile): void {
+  if (downloaded.has(id)) downloaded.delete(id);
+  downloaded.set(id, { version, delta });
+  while (downloaded.size > MAX_DOWNLOAD_CACHE) {
+    const oldestKey = downloaded.keys().next().value;
+    if (oldestKey === undefined) break;
+    downloaded.delete(oldestKey);
+  }
+}
+
 /** Files this app just created, by path — Elvis may take a moment to list them. */
 const justCreated = new Map<string, number>();
+/** Paths where this user's Elvis session is blocked from replacing existing files. */
+const replaceBlockedPaths = new Set<string>();
+/** Recent relay uploads from this site, kept briefly in case Elvis search lags after creation. */
+const recentRelayUploads = new Map<string, { at: number; delta: DeltaFile }>();
 
 const hitVersion = (hit: ElvisHit): string | null => {
   const v = hit.metadata?.versionNumber ?? hit.metadata?.assetFileModified ?? hit.metadata?.fileModified;
@@ -253,13 +289,60 @@ async function readAll(
     if (!got.ok || !got.bytes) return { error: { ...got, ok: false, stage: 'shared file' } };
     try {
       const delta = unpackDelta(got.bytes);
-      if (version) downloaded.set(hit.id, { version, delta });
+      if (version) cacheDownloaded(hit.id, version, delta);
       copies.push(delta);
     } catch {
       return { error: failure(`The file at ${path} isn't a PhotoTrack shared file, so PhotoTrack won't overwrite it. Choose another path.`) };
     }
   }
   return { hits: found.hits, copies };
+}
+
+/** Pending relay files in `<folder>/_relay/` for `path`. */
+async function readRelays(
+  bridge: DesktopBridge,
+  config: ElvisConfig,
+  path: string,
+): Promise<{ hits: ElvisHit[]; copies: DeltaFile[] }> {
+  if (!bridge.elvisFindRelayFiles) return { hits: [], copies: [] };
+  const found = await bridge.elvisFindRelayFiles(config, path);
+  if (!found.ok || !found.hits?.length) return { hits: [], copies: [] };
+  const hits: ElvisHit[] = [];
+  const copies: DeltaFile[] = [];
+  for (const hit of found.hits) {
+    const version = hitVersion(hit);
+    const cached = downloaded.get(hit.id);
+    if (version && cached && cached.version === version) {
+      hits.push(hit);
+      copies.push(cached.delta);
+      continue;
+    }
+    if (!hit.originalUrl) continue;
+    const got = await bridge.elvisDownload(config, hit.originalUrl);
+    if (!got.ok || !got.bytes) continue;
+    try {
+      const delta = unpackDelta(got.bytes);
+      if (version) cacheDownloaded(hit.id, version, delta);
+      hits.push(hit);
+      copies.push(delta);
+    } catch {
+      // Ignore any corrupt or non-PhotoTrack file in _relay.
+    }
+  }
+  return { hits, copies };
+}
+
+/** Best-effort removal of absorbed or superseded relay files from `_relay/`. */
+async function removeRelayHits(bridge: DesktopBridge, config: ElvisConfig, hits: ElvisHit[]): Promise<number> {
+  if (!hits.length || !bridge.elvisRemoveFiles) return 0;
+  const ids = hits.map((h) => h.id).filter(Boolean);
+  if (!ids.length) return 0;
+  const res = await bridge.elvisRemoveFiles(config, ids);
+  if (res.ok) {
+    for (const id of ids) downloaded.delete(id);
+    return res.removed ?? ids.length;
+  }
+  return 0;
 }
 
 /** Check in `payload` at `path`: a new version of the first copy, or a new file. */
@@ -282,56 +365,172 @@ async function writeFile(bridge: DesktopBridge, config: ElvisConfig, path: strin
   return { ok: true, wrote: true };
 }
 
+/**
+ * Write `payload` to `targetPath` in-place when permitted, or fall back to
+ * creating a relay file in `<folder>/_relay/` when this account is blocked
+ * from replacing existing files. Also cleans up absorbed or superseded relay
+ * files whenever possible.
+ */
+async function writeOrRelay(
+  bridge: DesktopBridge,
+  config: ElvisConfig,
+  targetPath: string,
+  primaryHit: ElvisHit | undefined,
+  relayHits: ElvisHit[],
+  needsPrimary: boolean,
+  needsAny: boolean,
+  getPayload: () => DeltaFile,
+): Promise<{ ok: boolean; wrote: boolean; usedRelay: boolean; relaysCleaned: number; error: ElvisRequestResult | null }> {
+  const blockKey = `${currentUserName() || getDeviceId()}::${targetPath}`;
+  const devId = getDeviceId();
+
+  if (!needsPrimary) {
+    // The main file already holds every change in `doc` (including any relay files we just read).
+    const cleaned = primaryHit && relayHits.length > 0 ? await removeRelayHits(bridge, config, relayHits) : 0;
+    return { ok: true, wrote: false, usedRelay: replaceBlockedPaths.has(blockKey), relaysCleaned: cleaned, error: null };
+  }
+
+  // If this user is already known to be blocked from replacing `targetPath` and all
+  // of their edits are already present in `_relay/`, don't hammer `/update` on idle ticks.
+  if (primaryHit && replaceBlockedPaths.has(blockKey) && !needsAny) {
+    const ownHits = relayHits.filter((h) => isOwnRelayFile(h, devId));
+    const cleaned = ownHits.length > 1 ? await removeRelayHits(bridge, config, ownHits.slice(0, -1)) : 0;
+    return { ok: true, wrote: false, usedRelay: true, relaysCleaned: cleaned, error: null };
+  }
+
+  const payload = getPayload();
+  const direct = await writeFile(bridge, config, targetPath, primaryHit, payload);
+  if (direct.ok) {
+    replaceBlockedPaths.delete(blockKey);
+    recentRelayUploads.delete(targetPath);
+    const cleaned = primaryHit && relayHits.length > 0 ? await removeRelayHits(bridge, config, relayHits) : 0;
+    return { ok: true, wrote: direct.wrote, usedRelay: false, relaysCleaned: cleaned, error: null };
+  }
+
+  // If there is no primary file yet, `/create` itself failed — report the error.
+  if (!primaryHit) {
+    return { ok: false, wrote: false, usedRelay: false, relaysCleaned: 0, error: direct.error ?? null };
+  }
+
+  // Replacing an existing file failed (e.g. remote firewall blocking `/services/update` with Filedata).
+  replaceBlockedPaths.add(blockKey);
+  if (!needsAny) {
+    return { ok: true, wrote: false, usedRelay: true, relaysCleaned: 0, error: null };
+  }
+
+  const rPath = relayPathFor(targetPath, devId, Date.now());
+  const relayRes = await bridge.elvisUpload(config, {
+    assetPath: rPath,
+    fileName: rPath.slice(rPath.lastIndexOf('/') + 1),
+    bytes: packDelta(payload),
+    contentType: 'application/octet-stream',
+  });
+  if (!relayRes.ok) {
+    return { ok: false, wrote: false, usedRelay: false, relaysCleaned: 0, error: (direct.error ?? { ...relayRes, stage: 'shared file' }) as ElvisRequestResult };
+  }
+
+  recentRelayUploads.set(targetPath, { at: Date.now(), delta: payload });
+  const ownPrev = relayHits.filter((h) => isOwnRelayFile(h, devId));
+  const cleaned = ownPrev.length > 0 ? await removeRelayHits(bridge, config, ownPrev) : 0;
+  return { ok: true, wrote: true, usedRelay: true, relaysCleaned: cleaned, error: null };
+}
+
 interface SharedOutcome {
   summary: MergeSummary;
   photosAdded: number;
   wrote: boolean;
+  usedRelay: boolean;
+  relaysCleaned: number;
   error: ElvisRequestResult | null;
 }
 
 async function syncSharedFile(bridge: DesktopBridge, config: ElvisConfig, path: string): Promise<SharedOutcome> {
-  const outcome: SharedOutcome = { summary: emptySummary(), photosAdded: 0, wrote: false, error: null };
+  const outcome: SharedOutcome = { summary: emptySummary(), photosAdded: 0, wrote: false, usedRelay: false, relaysCleaned: 0, error: null };
   const problem = trackingPathProblem(path);
   if (problem) return { ...outcome, error: failure(problem) };
   // If someone opens another project mid-cycle, nothing from this one lands in it.
-  const stillThisProject = () => useTrackerStore.getState().doc.elvisFile.trim() === path;
+  const stillThisProject = () => useStore.getState().doc.elvisFile.trim() === path;
 
   const data = await readAll(bridge, config, path);
   if ('error' in data) return { ...outcome, error: data.error };
+  const relayData = await readRelays(bridge, config, path);
+
   const photosPath = photosPathFor(path);
   const photos = await readAll(bridge, config, photosPath);
   if ('error' in photos) return { ...outcome, error: photos.error };
+  const relayPhotos = await readRelays(bridge, config, photosPath);
   if (!stillThisProject()) return outcome;
 
+  const allDataCopies = [...data.copies, ...relayData.copies];
+  const allPhotoCopies = [...photos.copies, ...relayPhotos.copies];
+
   // Merge into the project as it is at this moment, never a stale snapshot.
-  if (data.copies.length) {
-    const merged = mergeShared(useTrackerStore.getState().doc, data.copies);
+  if (allDataCopies.length) {
+    const merged = mergeShared(useStore.getState().doc, allDataCopies);
     if (summaryChanged(merged.summary)) applyRemote(merged.doc);
     outcome.summary = merged.summary;
   }
-  if (photos.copies.length) {
-    const merged = mergePhotos(useTrackerStore.getState().doc, photos.copies);
+  if (allPhotoCopies.length) {
+    const merged = mergePhotos(useStore.getState().doc, allPhotoCopies);
     if (merged.added) applyRemote(merged.doc);
     outcome.photosAdded = merged.added;
   }
 
+  if (!stillThisProject()) return outcome;
+  const doc = useStore.getState().doc;
+
+  const recentData = recentRelayUploads.get(path);
+  const effectiveDataCopies =
+    recentData && Date.now() - recentData.at < INDEX_GRACE_MS ? [...allDataCopies, recentData.delta] : allDataCopies;
+  const mainPayload = sharedPayload(doc);
+  const mainResult = await writeOrRelay(
+    bridge,
+    config,
+    path,
+    data.hits[0],
+    relayData.hits,
+    fileNeedsUpdate(doc, data.copies[0] ?? null, mainPayload),
+    stateNeedsUpdate(doc, effectiveDataCopies, mainPayload),
+    () => mainPayload,
+  );
+  if (!mainResult.ok) return { ...outcome, error: mainResult.error };
+  outcome.wrote = mainResult.wrote;
+  outcome.usedRelay = mainResult.usedRelay;
+  outcome.relaysCleaned += mainResult.relaysCleaned;
+
+  const recentPhotos = recentRelayUploads.get(photosPath);
+  const effectivePhotoCopies =
+    recentPhotos && Date.now() - recentPhotos.at < INDEX_GRACE_MS ? [...allPhotoCopies, recentPhotos.delta] : allPhotoCopies;
+  const photosResult = await writeOrRelay(
+    bridge,
+    config,
+    photosPath,
+    photos.hits[0],
+    relayPhotos.hits,
+    photosNeedUpdate(doc, photos.copies[0] ?? null),
+    photosStateNeedsUpdate(doc, effectivePhotoCopies),
+    () => photosPayload(doc),
+  );
+  if (!photosResult.ok) return { ...outcome, error: photosResult.error };
+  outcome.wrote = outcome.wrote || photosResult.wrote;
+  outcome.usedRelay = outcome.usedRelay || photosResult.usedRelay;
+  outcome.relaysCleaned += photosResult.relaysCleaned;
+
   const primary = data.hits[0];
+  const remainingRelays = Math.max(0, relayData.hits.length - mainResult.relaysCleaned + (mainResult.usedRelay && mainResult.wrote ? 1 : 0));
   useSyncStore.setState({
-    sharedFile: primary ? { path, id: primary.id, version: Number(primary.metadata?.versionNumber) || null, copies: data.hits.length } : null,
+    sharedFile: primary
+      ? {
+          path,
+          id: primary.id,
+          version: Number(primary.metadata?.versionNumber) || null,
+          copies: data.hits.length,
+          relayCount: remainingRelays,
+          usingRelay: outcome.usedRelay,
+        }
+      : null,
   });
 
-  if (!stillThisProject()) return outcome;
-  const doc = useTrackerStore.getState().doc;
-  if (fileNeedsUpdate(doc, data.copies[0] ?? null)) {
-    const result = await writeFile(bridge, config, path, primary, sharedPayload(doc));
-    if (!result.ok) return { ...outcome, error: result.error ?? null };
-    outcome.wrote = result.wrote;
-  }
-  if (photosNeedUpdate(doc, photos.copies[0] ?? null)) {
-    const result = await writeFile(bridge, config, photosPath, photos.hits[0], photosPayload(doc));
-    if (!result.ok) return { ...outcome, error: result.error ?? null };
-    outcome.wrote = outcome.wrote || result.wrote;
-  }
   return outcome;
 }
 
@@ -439,6 +638,99 @@ export function unlinkShot(rowId: string) {
   store.applyMergedDoc(unlinkRow(store.doc, rowId, stampNow()));
 }
 
+export interface HighResPreviewResult {
+  ok: boolean;
+  url?: string;
+  revokeOnClose?: boolean;
+  source?: 'elvis-highres' | 'local';
+  version?: string;
+  fileName?: string;
+  error?: string;
+}
+
+/**
+ * Pull the highest-resolution preview available for a shot from Elvis on
+ * demand when QC or a retoucher opens the QC Light-Booth Markup Studio.
+ * Read-only: never writes to any photo asset in Elvis.
+ */
+export async function fetchHighResElvisPreview(rowId: string): Promise<HighResPreviewResult> {
+  const store = useTrackerStore.getState();
+  const row = store.doc.rows[rowId];
+  if (!row) return { ok: false, error: 'Shot not found.' };
+
+  const bridge = desktop();
+  const { config } = useSyncStore.getState();
+
+  if (row.elvisAssetId && bridge && isConfigured(config)) {
+    const found = await bridge.elvisAssetsById(config, [row.elvisAssetId]);
+    if (found.ok && found.hits?.[0]) {
+      const hit = found.hits[0];
+      const facts = factsOf(hit);
+      const isWebOriginal = Boolean(hit.originalUrl && /\.(jpe?g|png|webp)$/i.test(facts.name));
+      const candidateUrls = [
+        ...(isWebOriginal && hit.originalUrl ? [hit.originalUrl] : []),
+        ...(hit.previewUrl ? [hit.previewUrl] : []),
+        ...(hit.thumbnailUrl ? [hit.thumbnailUrl] : []),
+      ];
+
+      for (const candidateUrl of candidateUrls) {
+        const image = await bridge.elvisFetchImage(config, candidateUrl);
+        if (image.ok && image.bytes && image.bytes.byteLength > 0) {
+          const ver = versionOf(hit);
+          // Also keep the stored preview up to date if Elvis has a newer version
+          try {
+            const held = useTrackerStore.getState().doc.elvisPreviews[hit.id];
+            if (!held || held.version !== ver) {
+              const asset = await io.importImageBytes(image.bytes, image.mime || 'image/jpeg', facts.name);
+              const curDoc = useTrackerStore.getState().doc;
+              const nextDoc = applyPreviews(curDoc, [hit], [{ assetId: hit.id, version: ver, asset }]);
+              if (nextDoc !== curDoc) applyRemote(nextDoc);
+            }
+          } catch {
+            // Ignore background thumbnail resize errors; the raw high-res blob is still returned below
+          }
+
+          if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+            const blobUrl = URL.createObjectURL(
+              new Blob([image.bytes.slice().buffer as ArrayBuffer], { type: image.mime || 'image/jpeg' }),
+            );
+            return {
+              ok: true,
+              url: blobUrl,
+              revokeOnClose: true,
+              source: 'elvis-highres',
+              version: ver,
+              fileName: facts.name,
+            };
+          }
+        }
+      }
+      return { ok: false, error: 'Elvis returned no preview image for this asset.' };
+    }
+    if (!found.ok) {
+      return { ok: false, error: found.error || 'Could not reach Elvis to pull high-res preview.' };
+    }
+  }
+
+  const localAsset = row.imageHash ? store.doc.assets[row.imageHash] : undefined;
+  const fallbackUrl = localAsset?.reviewUrl || localAsset?.thumbUrl;
+  if (fallbackUrl) {
+    return {
+      ok: true,
+      url: fallbackUrl,
+      revokeOnClose: false,
+      source: 'local',
+      fileName: localAsset?.fileName || row.elvisName || row.shotNum,
+    };
+  }
+  return {
+    ok: false,
+    error: row.elvisAssetId
+      ? 'Connect to Elvis in the Desktop app to pull the high-res preview.'
+      : 'No photo attached to this shot yet.',
+  };
+}
+
 /** The shared files already in a folder — for joining a project someone else started. */
 export async function listSharedFiles(folder: string): Promise<ElvisFindResult> {
   const bridge = desktop();
@@ -498,6 +790,8 @@ export function startAutoSync(): () => void {
     if (applyingRemote || state.revision === prev.revision || state.doc === prev.doc) return;
     // Another project opened: forget what was shown for the last one.
     if (state.doc.elvisFile !== prev.doc.elvisFile && useSyncStore.getState().status !== 'syncing') {
+      downloaded.clear();
+      recentRelayUploads.clear();
       useSyncStore.setState({ sharedFile: null, missing: [], lastError: null, status: restingStatus() });
     }
     const { config } = useSyncStore.getState();

@@ -1,54 +1,334 @@
-import { useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useState, type CSSProperties } from 'react';
 import { useTrackerStore } from '@/state/useTrackerStore';
+import { useUiStore } from '@/state/ui';
 import { useShallow } from 'zustand/react/shallow';
-import { activeSides, computeStats, matchesFilters } from '@/state/selectors';
-import { PIPELINE_STAGES, REJECT_KINDS, REJECT_LABELS, STAGE_LABELS, trackOf, type PropertyDef, type ShotRow } from '@/state/schema';
+import {
+  MILESTONE_META,
+  MILESTONE_ORDER,
+  activeSides,
+  computeStats,
+  currentMilestone,
+  filterRowIds,
+  type MilestoneId,
+} from '@/state/selectors';
+import { propertyStyle } from '@/state/properties';
+import {
+  PIPELINE_STAGES,
+  STAGE_LABELS,
+  trackOf,
+  type PropertyDef,
+  type ShotRow,
+} from '@/state/schema';
 import { FilterBar } from '@/components/shell/FilterBar';
 import { useProperties } from '@/components/ui/hooks';
+import { useFileImport } from '@/components/grid/useFileImport';
 import { pct } from '@/lib/format';
-import { TrackerRow } from './TrackerRow';
+import { TrackerRow, type SlotOption } from './TrackerRow';
+import { useRef } from 'react';
 
 type SortKey = 'order' | 'shotNum' | 'position' | 'retoucher';
 
-/** Sort by a shot's own value, or its first property's that has one. */
-const SORT_VALUE: Record<Exclude<SortKey, 'order'>, (r: ShotRow, props: PropertyDef[]) => string> = {
+const TAB_ALL = '__all__';
+const TAB_UNASSIGNED = '__unassigned__';
+
+/** Sort by a shot's own value, or its focused/first property's that has one. */
+const SORT_VALUE: Record<
+  Exclude<SortKey, 'order'>,
+  (r: ShotRow, props: PropertyDef[], focusedProp: PropertyDef | null) => string
+> = {
   shotNum: (r) => r.shotNum || r.elvisName,
-  position: (r, props) => activeSides(r, props).map((side) => trackOf(r, side).position).find(Boolean) ?? '',
-  retoucher: (r, props) => activeSides(r, props).map((side) => trackOf(r, side).retoucher).find(Boolean) ?? '',
+  position: (r, props, focusedProp) =>
+    focusedProp
+      ? trackOf(r, focusedProp.id).position
+      : (activeSides(r, props)
+          .map((side) => trackOf(r, side).position)
+          .find(Boolean) ?? ''),
+  retoucher: (r, props, focusedProp) =>
+    focusedProp
+      ? trackOf(r, focusedProp.id).retoucher
+      : (activeSides(r, props)
+          .map((side) => trackOf(r, side).retoucher)
+          .find(Boolean) ?? ''),
 };
 
+interface SheetSlotGroup {
+  position: string;
+  mains: string[];
+  alts: string[];
+}
+
 /**
- * The tabloid sheet: one row per shot, laid out for print. The header, the
- * progress summary and the table print; everything marked `.no-print` drops
- * out (print.css). Sorting is display-only — clicking a header to look at an
- * order isn't an edit, and doesn't change the shared shot order.
+ * The tabloid sheet: organized by Property Focus Tabs, Slot-Grouped hierarchy
+ * (★ Main Select on top with connected Alts indented below), Cross-Property
+ * "Also On" badges, and color-coded progress step squares.
  */
 export function TrackerSheet() {
   const rowIds = useTrackerStore(useShallow((s) => s.doc.rowIds));
   const doc = useTrackerStore((s) => s.doc);
   const filters = useTrackerStore(useShallow((s) => s.filters));
+  const pinnedRowIds = useTrackerStore(useShallow((s) => s.pinnedRowIds));
+  const clearPinnedRows = useTrackerStore((s) => s.clearPinnedRows);
   const header = useTrackerStore(useShallow((s) => s.doc.header));
   const setHeader = useTrackerStore((s) => s.setHeader);
   const addRow = useTrackerStore((s) => s.addRow);
+  const openRow = useTrackerStore((s) => s.openRow);
+  const openCompare = useUiStore((s) => s.openCompare);
   const properties = useProperties();
+  const { promptAndImportFiles, duplicateAndPickPhoto } = useFileImport();
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const [activeTab, setActiveTab] = useState<string>(() => properties[0]?.id ?? TAB_ALL);
+  const [groupBySlot, setGroupBySlot] = useState<boolean>(true);
+  const [collapseAllAlts, setCollapseAllAlts] = useState<boolean>(false);
+  const [collapsedSlots, setCollapsedSlots] = useState<Record<string, boolean>>({});
+  const [milestoneFilter, setMilestoneFilter] = useState<MilestoneId | 'all'>('all');
   const [sort, setSort] = useState<{ key: SortKey; asc: boolean }>({ key: 'order', asc: true });
 
+  const switchTab = (tab: string) => {
+    clearPinnedRows();
+    setActiveTab(tab);
+  };
+
+  // Sync with FilterBar's property filter if user changes it from the top FilterBar
+  useEffect(() => {
+    if (filters.property === 'none') {
+      setActiveTab(TAB_UNASSIGNED);
+    } else if (filters.property === 'shared') {
+      setActiveTab(TAB_ALL);
+    } else if (filters.property !== 'all' && properties.some((p) => p.id === filters.property)) {
+      setActiveTab(filters.property);
+    }
+  }, [filters.property, properties]);
+
+  // Ensure activeTab remains valid if a property is hidden/removed
+  useEffect(() => {
+    if (
+      activeTab !== TAB_ALL &&
+      activeTab !== TAB_UNASSIGNED &&
+      !properties.some((p) => p.id === activeTab)
+    ) {
+      setActiveTab(properties[0]?.id ?? TAB_ALL);
+    }
+  }, [activeTab, properties]);
+
+  const focusedProp = useMemo(
+    () => properties.find((p) => p.id === activeTab) ?? null,
+    [properties, activeTab],
+  );
+
+  useEffect(() => {
+    useUiStore.getState().setActivePropertyId(focusedProp?.id ?? properties[0]?.id ?? null);
+  }, [focusedProp?.id, properties]);
+
+  // Base filtered rows from global search/stage/concern filters (plus sticky pinned rows)
+  const baseVisible = useMemo(() => {
+    const filtered = filterRowIds(rowIds, doc.rows, { ...filters, property: 'all' }, properties);
+    if (pinnedRowIds.length === 0) return filtered;
+    const set = new Set(filtered);
+    for (const id of pinnedRowIds) {
+      if (doc.rows[id]) set.add(id);
+    }
+    return rowIds.filter((id) => set.has(id));
+  }, [rowIds, doc.rows, filters, properties, pinnedRowIds]);
+
+  // Counts per property tab (within base search/filter)
+  const tabCounts = useMemo(() => {
+    const byProp: Record<string, { total: number; mains: number; alts: number; crossCount: number }> = {};
+    for (const p of properties) {
+      byProp[p.id] = { total: 0, mains: 0, alts: 0, crossCount: 0 };
+    }
+    let unassigned = 0;
+    for (const id of baseVisible) {
+      const r = doc.rows[id];
+      if (!r) continue;
+      const sides = activeSides(r, properties);
+      if (sides.length === 0) {
+        unassigned++;
+      }
+      for (const s of sides) {
+        if (!byProp[s]) continue;
+        byProp[s].total++;
+        if (trackOf(r, s).selectType === 'main') byProp[s].mains++;
+        else byProp[s].alts++;
+        if (sides.length > 1) byProp[s].crossCount++;
+      }
+    }
+    return { byProp, unassigned, all: baseVisible.length };
+  }, [baseVisible, doc.rows, properties]);
+
+  // Rows belonging to the active Property Tab (retaining pinnedRowIds so edited rows don't vanish mid-edit)
+  const tabRowIds = useMemo(() => {
+    const pinnedSet = new Set(pinnedRowIds);
+    if (activeTab === TAB_ALL) return baseVisible;
+    if (activeTab === TAB_UNASSIGNED) {
+      return baseVisible.filter((id) => {
+        if (pinnedSet.has(id)) return true;
+        const r = doc.rows[id];
+        return r && activeSides(r, properties).length === 0;
+      });
+    }
+    return baseVisible.filter((id) => {
+      if (pinnedSet.has(id)) return true;
+      const r = doc.rows[id];
+      return r && Boolean(r.tracks[activeTab]?.on);
+    });
+  }, [baseVisible, activeTab, doc.rows, properties, pinnedRowIds]);
+
+  // Helper to get a row's milestone on the current tab
+  const rowMilestoneOnTab = useMemo(() => {
+    const map: Record<string, MilestoneId> = {};
+    for (const id of tabRowIds) {
+      const r = doc.rows[id];
+      if (!r) continue;
+      if (focusedProp) {
+        map[id] = currentMilestone(r, focusedProp.id).id;
+      } else {
+        const sides = activeSides(r, properties);
+        if (sides.length === 0) {
+          map[id] = 'waiting';
+        } else {
+          // Pick the primary/first active side's milestone
+          const milestones = sides.map((s) => currentMilestone(r, s).id);
+          if (milestones.includes('reject')) map[id] = 'reject';
+          else map[id] = milestones[0];
+        }
+      }
+    }
+    return map;
+  }, [tabRowIds, doc.rows, focusedProp, properties]);
+
+  // Milestone counts for the interactive Stage Color Legend Bar
+  const milestoneCounts = useMemo(() => {
+    const counts: Record<MilestoneId, number> = {
+      waiting: 0,
+      retouched: 0,
+      qc: 0,
+      assembled: 0,
+      submitted: 0,
+      approved: 0,
+      reject: 0,
+    };
+    for (const id of tabRowIds) {
+      const m = rowMilestoneOnTab[id] ?? 'waiting';
+      counts[m] = (counts[m] ?? 0) + 1;
+    }
+    return counts;
+  }, [tabRowIds, rowMilestoneOnTab]);
+
+  // Apply milestone filter + column sort
   const visible = useMemo(() => {
-    const ids = rowIds.filter((id) => doc.rows[id] && matchesFilters(doc.rows[id], filters, properties));
-    if (sort.key === 'order') return ids;
+    const filtered =
+      milestoneFilter === 'all'
+        ? tabRowIds
+        : tabRowIds.filter((id) => rowMilestoneOnTab[id] === milestoneFilter);
+
+    if (sort.key === 'order') return filtered;
     const value = SORT_VALUE[sort.key];
-    return [...ids].sort((a, b) => {
-      const va = value(doc.rows[a], properties).trim();
-      const vb = value(doc.rows[b], properties).trim();
+    return [...filtered].sort((a, b) => {
+      const va = value(doc.rows[a], properties, focusedProp).trim();
+      const vb = value(doc.rows[b], properties, focusedProp).trim();
       if (!va !== !vb) return va ? -1 : 1;
       const cmp = va.localeCompare(vb, undefined, { numeric: true });
       return sort.asc ? cmp : -cmp;
     });
-  }, [rowIds, doc, filters, sort, properties]);
+  }, [tabRowIds, milestoneFilter, rowMilestoneOnTab, sort, doc.rows, properties, focusedProp]);
+
+  // Compute all existing slots in the focused property so any row can link to a slot in 1 click
+  const slotOptions = useMemo<SlotOption[]>(() => {
+    if (!focusedProp) return [];
+    const byPos = new Map<string, { mainRowId: string | null; mainLabel: string }>();
+    for (const id of doc.rowIds) {
+      const r = doc.rows[id];
+      if (!r || !r.tracks[focusedProp.id]?.on) continue;
+      const t = trackOf(r, focusedProp.id);
+      const pos = t.position.trim();
+      if (!pos) continue;
+      const existing = byPos.get(pos);
+      const label = r.shotNum || r.elvisName || 'Shot';
+      if (!existing) {
+        byPos.set(pos, {
+          mainRowId: t.selectType === 'main' ? id : null,
+          mainLabel: t.selectType === 'main' ? `Select: ${label}` : label,
+        });
+      } else if (t.selectType === 'main' && !existing.mainRowId) {
+        existing.mainRowId = id;
+        existing.mainLabel = `Select: ${label}`;
+      }
+    }
+    return [...byPos.entries()]
+      .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }))
+      .map(([position, info]) => ({
+        position,
+        mainRowId: info.mainRowId,
+        mainLabel: info.mainLabel,
+      }));
+  }, [focusedProp, doc.rowIds, doc.rows]);
+
+  // Group visible rows into Spread/Slide slots when on a focused property tab
+  const slotGroups = useMemo<SheetSlotGroup[]>(() => {
+    if (!focusedProp) return [];
+    const byPos = new Map<string, SheetSlotGroup>();
+    for (const id of visible) {
+      const r = doc.rows[id];
+      if (!r) continue;
+      const t = trackOf(r, focusedProp.id);
+      const pos = t.position.trim();
+      let slot = byPos.get(pos);
+      if (!slot) {
+        slot = { position: pos, mains: [], alts: [] };
+        byPos.set(pos, slot);
+      }
+      if (t.selectType === 'main') {
+        slot.mains.push(id);
+      } else {
+        slot.alts.push(id);
+      }
+    }
+    return [...byPos.values()].sort((a, b) => {
+      if (!a.position !== !b.position) return a.position ? -1 : 1;
+      return a.position.localeCompare(b.position, undefined, { numeric: true, sensitivity: 'base' });
+    });
+  }, [focusedProp, visible, doc.rows]);
 
   const stats = useMemo(() => computeStats(doc), [doc]);
   const by = (key: SortKey) => () => setSort((s) => ({ key, asc: s.key === key ? !s.asc : true }));
   const arrow = (key: SortKey) => (sort.key === key ? (sort.asc ? ' ↑' : ' ↓') : '');
+
+  // Jump to another property tab when clicking a Cross-Property ("Also On") badge
+  const handleJumpToProperty = (targetPropId: string, targetRowId: string) => {
+    setActiveTab(targetPropId);
+    setMilestoneFilter('all');
+    const targetRow = doc.rows[targetRowId];
+    if (targetRow) {
+      const targetPos = trackOf(targetRow, targetPropId).position.trim();
+      setCollapsedSlots((prev) => ({ ...prev, [targetPos]: false }));
+      if (trackOf(targetRow, targetPropId).selectType === 'alt') {
+        setCollapseAllAlts(false);
+      }
+    }
+    openRow(targetRowId);
+    setTimeout(() => {
+      const el = document.getElementById(`sheet-row-${targetRowId}`);
+      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 60);
+  };
+
+  const toggleSlotAlts = (posKey: string) => {
+    setCollapsedSlots((prev) => ({ ...prev, [posKey]: !prev[posKey] }));
+  };
+
+  const posLabelSingular = focusedProp
+    ? focusedProp.positionLabel.replace(/\s*#$/, '')
+    : positionHeading(properties);
+
+  const totalCols = doc.sheet.showThumbnails ? 12 : 11;
+
+  const defaultNewShotPropId = focusedProp?.id ?? properties[0]?.id ?? null;
+
+  const handleAddShot = () => {
+    const id = addRow(defaultNewShotPropId ? { propIds: [defaultNewShotPropId] } : undefined);
+    openRow(id);
+  };
 
   return (
     <div className="view-col">
@@ -58,82 +338,431 @@ export function TrackerSheet() {
             Original order
           </button>
         )}
-        <button className="btn" onClick={addRow}>
+        <button className="btn" onClick={() => openCompare()}>
+          ⇄ Compare
+        </button>
+        <button
+          className="btn"
+          onClick={handleAddShot}
+          title={
+            focusedProp
+              ? `Add a new shot to ${focusedProp.name} (N)`
+              : 'Add a new shot to the primary property (N)'
+          }
+        >
           + Add shot
         </button>
+        <button
+          type="button"
+          className="btn btn-primary"
+          onClick={() => fileInputRef.current?.click()}
+          title="Import photos and choose property"
+        >
+          Add photos…
+        </button>
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*"
+          multiple
+          hidden
+          onChange={(e) => {
+            if (e.target.files && e.target.files.length > 0) {
+              promptAndImportFiles(
+                e.target.files,
+                defaultNewShotPropId ? { propIds: [defaultNewShotPropId] } : undefined,
+              );
+            }
+            e.target.value = '';
+          }}
+        />
       </FilterBar>
 
+      {/* Property Focus Tabs + Slot Hierarchy Controls */}
+      <div className="sheet-focus-bar no-print">
+        <div className="sheet-prop-tabs" role="tablist" aria-label="Property Sheet Tabs">
+          {properties.map((prop) => {
+            const c = tabCounts.byProp[prop.id] ?? { total: 0, mains: 0, alts: 0, crossCount: 0 };
+            const isActive = activeTab === prop.id;
+            return (
+              <button
+                key={prop.id}
+                type="button"
+                role="tab"
+                aria-selected={isActive}
+                className={`sheet-prop-tab sheet-prop-tab-2line ${isActive ? 'active' : ''}`}
+                style={propertyStyle(prop.color) as CSSProperties}
+                onClick={() => switchTab(prop.id)}
+              >
+                <span className="sheet-tab-top">
+                  <span className="sheet-tab-dot" />
+                  <span className="sheet-tab-name">{prop.name}</span>
+                  <span className="sheet-tab-count">{c.total}</span>
+                </span>
+                <span className="sheet-tab-roles" title={`${c.mains} Main Selects, ${c.alts} Alts`}>
+                  {c.mains} sel · {c.alts} alt{c.alts === 1 ? '' : 's'}
+                </span>
+              </button>
+            );
+          })}
+          {tabCounts.unassigned > 0 && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === TAB_UNASSIGNED}
+              className={`sheet-prop-tab sheet-prop-tab-neutral ${activeTab === TAB_UNASSIGNED ? 'active' : ''}`}
+              onClick={() => switchTab(TAB_UNASSIGNED)}
+            >
+              <span className="sheet-tab-name">Unassigned</span>
+              <span className="sheet-tab-count">{tabCounts.unassigned}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === TAB_ALL}
+            className={`sheet-prop-tab sheet-prop-tab-neutral ${activeTab === TAB_ALL ? 'active' : ''}`}
+            onClick={() => switchTab(TAB_ALL)}
+            title="Show all properties stacked in a master list"
+          >
+            <span className="sheet-tab-name">All / Master List</span>
+            <span className="sheet-tab-count">{tabCounts.all}</span>
+          </button>
+        </div>
+
+        {focusedProp && (
+          <div className="sheet-hierarchy-controls">
+            <div className="segmented" role="group" aria-label="Sheet grouping">
+              <button
+                type="button"
+                className={groupBySlot ? 'active' : ''}
+                onClick={() => setGroupBySlot(true)}
+                title={`Group shots by ${posLabelSingular} with Main Select on top and Alts indented below`}
+              >
+                Group by {posLabelSingular}
+              </button>
+              <button
+                type="button"
+                className={!groupBySlot ? 'active' : ''}
+                onClick={() => setGroupBySlot(false)}
+                title="Show flat list without slot grouping"
+              >
+                Flat List
+              </button>
+            </div>
+            {groupBySlot && (
+              <button
+                type="button"
+                className={`btn btn-sm ${collapseAllAlts ? 'btn-primary' : 'btn-ghost'}`}
+                onClick={() => setCollapseAllAlts((v) => !v)}
+                title="Hide or show all indented Alt rows so you can scan only Main Selects"
+              >
+                {collapseAllAlts ? 'Show Alts' : 'Selects Only'}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Interactive Stage Progress Color Legend Bar */}
+      <div className="milestone-legend-bar no-print" role="toolbar" aria-label="Filter by progress step color">
+        <span className="milestone-legend-label">Progress Step Color:</span>
+        <button
+          type="button"
+          className={`milestone-filter-chip ${milestoneFilter === 'all' ? 'active' : ''}`}
+          onClick={() => setMilestoneFilter('all')}
+        >
+          All ({tabRowIds.length})
+        </button>
+        {MILESTONE_ORDER.map((mId) => {
+          const meta = MILESTONE_META[mId];
+          const count = milestoneCounts[mId] ?? 0;
+          const isActive = milestoneFilter === mId;
+          return (
+            <button
+              key={mId}
+              type="button"
+              className={`milestone-filter-chip ${isActive ? 'active' : ''} ${count === 0 ? 'is-zero' : ''}`}
+              style={
+                {
+                  '--ms-color': meta.color,
+                  '--ms-bg': meta.bg,
+                  '--ms-text': meta.color,
+                  '--ms-border': meta.border,
+                } as CSSProperties
+              }
+              onClick={() => setMilestoneFilter((cur) => (cur === mId ? 'all' : mId))}
+              title={`Filter sheet to shots currently at "${meta.label}" (${count})`}
+            >
+              <span className={`milestone-sq ${mId === 'waiting' ? 'milestone-sq-hollow' : ''}`} />
+              <span className="milestone-chip-name">{meta.label}</span>
+              <span className="milestone-chip-count">{count}</span>
+            </button>
+          );
+        })}
+      </div>
+
       <div className="sheet-scroll">
-        <div className="sheet-page">
+        <div
+          className="sheet-page"
+          style={focusedProp ? (propertyStyle(focusedProp.color) as CSSProperties) : undefined}
+        >
           <div className="sheet-header">
             <div className="sheet-header-main">
-              <h1>Photo Production Tracker</h1>
+              <div className="sheet-title-row">
+                <h1>
+                  {focusedProp ? `${focusedProp.name} — Production Sheet` : 'Photo Production Tracker'}
+                </h1>
+                {stats.openConcerns > 0 && (
+                  <div className="sheet-summary-concerns">{stats.openConcerns} open concern(s)</div>
+                )}
+              </div>
               <div className="sheet-header-fields">
-                <label>
-                  Event <input value={header.event} placeholder="Title / client" onChange={(e) => setHeader({ event: e.target.value })} />
+                <label className="sheet-header-field">
+                  <span>Event / Shoot</span>
+                  <input
+                    value={header.event}
+                    placeholder="Title / client"
+                    onChange={(e) => setHeader({ event: e.target.value })}
+                  />
                 </label>
-                <label>
-                  Lead <input value={header.name} placeholder="Manager / lead" onChange={(e) => setHeader({ name: e.target.value })} />
+                <label className="sheet-header-field">
+                  <span>Lead</span>
+                  <input
+                    value={header.name}
+                    placeholder="Manager / lead"
+                    onChange={(e) => setHeader({ name: e.target.value })}
+                  />
                 </label>
-                <label>
-                  Date <input value={header.date} placeholder="Date / time" onChange={(e) => setHeader({ date: e.target.value })} />
+                <label className="sheet-header-field">
+                  <span>Date</span>
+                  <input
+                    value={header.date}
+                    placeholder="Date / time"
+                    onChange={(e) => setHeader({ date: e.target.value })}
+                  />
                 </label>
               </div>
             </div>
             <div className="sheet-summary">
-              {properties.map((prop) => {
+              {(focusedProp ? [focusedProp] : properties).map((prop) => {
                 const s = stats.sides[prop.id];
+                if (!s) return null;
                 return (
                   <div key={prop.id} className="sheet-summary-side">
-                    <strong>{prop.name}</strong> {s.complete}/{s.shots} complete ({pct(s.complete, s.shots)}%)
-                    {s.rejected > 0 && <span className="reject-text"> · {s.rejected} on reject</span>}
-                    <span className="sheet-summary-stages">
-                      {PIPELINE_STAGES.map((stage) => `${STAGE_LABELS[stage]} ${s.stages[stage].done}/${s.stages[stage].eligible}`).join(' · ')}
-                    </span>
+                    <div className="sheet-summary-top">
+                      <strong>{prop.name}</strong>
+                      <span>
+                        {s.complete}/{s.shots} complete ({pct(s.complete, s.shots)}%)
+                      </span>
+                      <span className="sheet-summary-roles">
+                        {s.mains} select{s.mains === 1 ? '' : 's'} · {s.alts} alt{s.alts === 1 ? '' : 's'}
+                      </span>
+                      {s.rejected > 0 && <span className="reject-text">{s.rejected} on reject</span>}
+                    </div>
+                    <div className="sheet-summary-stages">
+                      {PIPELINE_STAGES.map((stage) => (
+                        <span key={stage} className="sheet-stage-stat">
+                          <span
+                            className="milestone-sq-inline"
+                            style={{ '--ms-color': MILESTONE_META[stage].color } as CSSProperties}
+                          />
+                          {STAGE_LABELS[stage]} <b>{s.stages[stage].done}/{s.stages[stage].eligible}</b>
+                        </span>
+                      ))}
+                    </div>
                   </div>
                 );
               })}
-              {stats.openConcerns > 0 && <div className="sheet-summary-concerns">{stats.openConcerns} open concern(s)</div>}
             </div>
           </div>
 
           <table className="sheet-table">
             <thead>
               <tr>
-                <th className="no-print" />
-                <th className="no-print" />
-                {doc.sheet.showThumbnails && <th>Photo</th>}
-                <th className="sortable" onClick={by('shotNum')}>
+                <th className="col-check sticky-col sticky-col-1 no-print" />
+                <th className="col-drag sticky-col sticky-col-2 no-print" />
+                {doc.sheet.showThumbnails && (
+                  <th className="col-photo sticky-col sticky-col-3">Photo</th>
+                )}
+                <th
+                  className={`col-shot sticky-col ${doc.sheet.showThumbnails ? 'sticky-col-4' : 'sticky-col-3-nothumb'} sortable`}
+                  onClick={by('shotNum')}
+                >
                   Shot #{arrow('shotNum')}
                 </th>
-                <th>Type</th>
-                <th>Runs in</th>
-                <th className="sortable" onClick={by('position')}>
-                  {positionHeading(properties)}
-                  {arrow('position')}
+                <th className="col-notes">Description &amp; Type</th>
+                <th className="col-select">Role (Select / Alt)</th>
+                <th className="col-pos sortable" onClick={by('position')}>
+                  {posLabelSingular} #{arrow('position')}
                 </th>
-                <th>Select</th>
-                <th className="sortable" onClick={by('retoucher')}>
+                <th className="col-cross-prop">
+                  {focusedProp ? 'Also On (Cross-Property)' : 'Runs in'}
+                </th>
+                <th className="col-retoucher sortable" onClick={by('retoucher')}>
                   Retoucher{arrow('retoucher')}
                 </th>
-                {PIPELINE_STAGES.map((stage) => (
-                  <th key={stage}>{STAGE_LABELS[stage]}</th>
-                ))}
-                {REJECT_KINDS.map((kind) => (
-                  <th key={kind} className="reject-head">
-                    {REJECT_LABELS[kind]}
-                  </th>
-                ))}
-                <th className="no-print" />
+                <th className="col-pipeline">
+                  Current Step &amp; Pipeline (1 Ret → 2 QC OK / Reject → 5 App)
+                </th>
+                <th className="col-reject reject-head">Office Reject</th>
+                <th className="col-open no-print" />
               </tr>
             </thead>
             <tbody>
-              {visible.map((id) => (
-                <TrackerRow key={id} rowId={id} />
-              ))}
+              {(() => {
+                let runningIndex = 0;
+                if (focusedProp && groupBySlot) {
+                  return slotGroups.map((slot) => {
+                    const slotKey = slot.position || '__unplaced__';
+                    const isUnplaced = !slot.position;
+                    const altsHidden = collapseAllAlts || Boolean(collapsedSlots[slotKey]);
+                    const primaryMainRow = slot.mains[0] ? doc.rows[slot.mains[0]] : null;
+
+                    return (
+                      <Fragment key={slotKey}>
+                        <tr
+                          className={`slot-group-row ${isUnplaced ? 'slot-group-row-unplaced' : ''}`}
+                        >
+                          <td colSpan={totalCols}>
+                            <div className="slot-group-bar">
+                              <div className="slot-group-left">
+                                <span className="slot-group-title">
+                                  {isUnplaced
+                                    ? `Unplaced Shots — No ${posLabelSingular} # Assigned Yet`
+                                    : `${posLabelSingular} ${slot.position}`}
+                                </span>
+                                <span className="slot-group-badges">
+                                  <span
+                                    className={`slot-count-pill ${slot.mains.length === 0 ? 'slot-count-warn' : 'slot-count-main'}`}
+                                  >
+                                    {slot.mains.length} Select{slot.mains.length === 1 ? '' : 's'}
+                                  </span>
+                                  {slot.alts.length > 0 && (
+                                    <span className="slot-count-pill slot-count-alt">
+                                      {slot.alts.length} Alt{slot.alts.length === 1 ? '' : 's'}
+                                    </span>
+                                  )}
+                                </span>
+                                {primaryMainRow && !isUnplaced && (
+                                  <span className="slot-lead-summary">
+                                    Lead: <strong>{primaryMainRow.shotNum || primaryMainRow.elvisName}</strong>
+                                    {primaryMainRow.notes ? ` — ${primaryMainRow.notes}` : ''}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="slot-group-actions no-print">
+                                {(primaryMainRow || slot.alts[0]) && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm slot-bar-btn"
+                                    onClick={() =>
+                                      duplicateAndPickPhoto(primaryMainRow?.id ?? slot.alts[0], focusedProp.id)
+                                    }
+                                    title={`Duplicate ${posLabelSingular} ${slot.position || 'shot'} general data as an Alt and choose a replacement photo`}
+                                  >
+                                    + Add Alt
+                                  </button>
+                                )}
+                                {!isUnplaced && slot.mains.length + slot.alts.length > 1 && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm slot-bar-btn"
+                                    onClick={() =>
+                                      openCompare({
+                                        propId: focusedProp.id,
+                                        position: slot.position,
+                                      })
+                                    }
+                                    title={`Open ${posLabelSingular} ${slot.position} in Side-by-Side Cull & Compare`}
+                                  >
+                                    ⇄ Compare {posLabelSingular} ({slot.mains.length + slot.alts.length})
+                                  </button>
+                                )}
+                                {slot.alts.length > 0 && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-ghost slot-bar-btn"
+                                    onClick={() => {
+                                      if (collapseAllAlts) {
+                                        setCollapseAllAlts(false);
+                                      } else {
+                                        toggleSlotAlts(slotKey);
+                                      }
+                                    }}
+                                  >
+                                    {altsHidden
+                                      ? `▸ Show ${slot.alts.length} Alt${slot.alts.length === 1 ? '' : 's'}`
+                                      : `▾ Hide ${slot.alts.length} Alt${slot.alts.length === 1 ? '' : 's'}`}
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          </td>
+                        </tr>
+
+                        {/* Main Selects at the top of the slot */}
+                        {slot.mains.map((id) => (
+                          <TrackerRow
+                            key={id}
+                            rowId={id}
+                            rowIndex={runningIndex++}
+                            focusedProp={focusedProp}
+                            roleVariant={isUnplaced ? 'unplaced' : 'main'}
+                            slotOptions={slotOptions}
+                            onJumpToProperty={handleJumpToProperty}
+                          />
+                        ))}
+
+                        {/* Connected Alts indented directly below the Main Select */}
+                        {!altsHidden &&
+                          slot.alts.map((id) => (
+                            <TrackerRow
+                              key={id}
+                              rowId={id}
+                              rowIndex={runningIndex++}
+                              focusedProp={focusedProp}
+                              roleVariant={isUnplaced ? 'unplaced' : 'alt'}
+                              connectedMainRow={primaryMainRow}
+                              slotOptions={slotOptions}
+                              onJumpToProperty={handleJumpToProperty}
+                            />
+                          ))}
+                      </Fragment>
+                    );
+                  });
+                }
+
+                return visible.map((id) => {
+                  const r = doc.rows[id];
+                  const variant =
+                    focusedProp && r?.tracks[focusedProp.id]?.on
+                      ? trackOf(r, focusedProp.id).selectType === 'main'
+                        ? 'main'
+                        : 'alt'
+                      : undefined;
+                  return (
+                    <TrackerRow
+                      key={id}
+                      rowId={id}
+                      rowIndex={runningIndex++}
+                      focusedProp={focusedProp}
+                      roleVariant={variant}
+                      slotOptions={slotOptions}
+                      onJumpToProperty={handleJumpToProperty}
+                    />
+                  );
+                });
+              })()}
             </tbody>
           </table>
-          {visible.length === 0 && <p className="muted center sheet-empty">No shots to show.</p>}
+          {visible.length === 0 && (
+            <p className="muted center sheet-empty">
+              {milestoneFilter !== 'all'
+                ? `No shots on this tab are currently at "${MILESTONE_META[milestoneFilter].label}".`
+                : 'No shots to show.'}
+            </p>
+          )}
         </div>
       </div>
     </div>

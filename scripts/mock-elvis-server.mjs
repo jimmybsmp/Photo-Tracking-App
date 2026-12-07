@@ -104,7 +104,21 @@ function parseMultipart(body, contentType) {
 /** `preview(asset)` can supply real JPEG bytes for UI runs; the default is a 1×1 pixel. */
 export function startMockElvis({ dialect = 'token', assetCount = 2, pageCap = 200, preview = () => PIXEL_JPEG } = {}) {
   const ASSETS = seedAssets(assetCount);
-  const state = { logins: 0, updates: [], uploads: [], queries: [], log: [], expireNext: false, assets: ASSETS, imageFetches: 0, files: new Map(), nextId: 1 };
+  const state = {
+    logins: 0,
+    updates: [],
+    uploads: [],
+    removes: [],
+    queries: [],
+    log: [],
+    expireNext: false,
+    forbidReplace: false,
+    forbidRemove: false,
+    assets: ASSETS,
+    imageFetches: 0,
+    files: new Map(),
+    nextId: 1,
+  };
   const TOKEN = 'tok-abc123';
   const CSRF = 'csrf-xyz789';
   const SESSION = 'JSESSIONID=sess-42';
@@ -197,16 +211,42 @@ export function startMockElvis({ dialect = 'token', assetCount = 2, pageCap = 20
           const name = assetPath.slice(slash + 1);
           ASSETS.push({ id, metadata: { filename: name, name, folderPath: assetPath.slice(0, slash) || '/', assetPath, versionNumber: 1 } });
           state.files.set(id, Buffer.from(file.bytes));
-          state.uploads.push({ endpoint, id, version: 1 });
+          state.uploads.push({ endpoint, id, version: 1, assetPath });
           return send(res, 200, { id, metadata: { assetPath } });
+        }
+        if (state.forbidReplace) {
+          return send(res, 403, { errorcode: 403, message: 'Replace not permitted through firewall' });
         }
         const id = parsed.fields.id;
         const asset = ASSETS.find((a) => a.id === id);
         if (!asset) return send(res, 404, { errorcode: 404, message: `No asset ${id}` });
         asset.metadata.versionNumber = (asset.metadata.versionNumber ?? 1) + 1;
         state.files.set(id, Buffer.from(file.bytes));
-        state.uploads.push({ endpoint, id, version: asset.metadata.versionNumber });
+        state.uploads.push({ endpoint, id, version: asset.metadata.versionNumber, assetPath: asset.metadata.assetPath });
         return send(res, 200, { id, metadata: { versionNumber: asset.metadata.versionNumber } });
+      }
+
+      if (endpoint === 'remove') {
+        if (req.method !== 'POST' || !isForm) return send(res, 400, { errorcode: 400, message: 'remove expects form POST' });
+        if (state.forbidRemove) {
+          return send(res, 403, { errorcode: 403, message: 'Remove not permitted through firewall' });
+        }
+        const ids = (params.get('ids') || '')
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (!ids.length) return send(res, 400, { errorcode: 400, message: 'missing ids' });
+        let processedCount = 0;
+        for (const id of ids) {
+          const idx = ASSETS.findIndex((a) => a.id === id);
+          if (idx !== -1) {
+            ASSETS.splice(idx, 1);
+            state.files.delete(id);
+            processedCount++;
+          }
+        }
+        state.removes.push(...ids);
+        return send(res, 200, { processedCount });
       }
 
       if (endpoint.startsWith('preview/')) {
@@ -250,6 +290,8 @@ export function startMockElvis({ dialect = 'token', assetCount = 2, pageCap = 20
         origin: `http://127.0.0.1:${port}`,
         state,
         expireSession: () => (state.expireNext = true),
+        setForbidReplace: (v) => (state.forbidReplace = Boolean(v)),
+        setForbidRemove: (v) => (state.forbidRemove = Boolean(v)),
         /** A retoucher checks in a new version of a photo in Elvis. */
         newVersion: (id) => {
           const asset = ASSETS.find((a) => a.id === id);

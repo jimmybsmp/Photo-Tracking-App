@@ -75,12 +75,25 @@ function mix(hex: string, toward: [number, number, number], amount: number): str
   return `#${rgb.map((c) => c.toString(16).padStart(2, '0')).join('')}`;
 }
 
+const styleCache = new Map<string, Readonly<Record<string, string>>>();
+
 /**
  * CSS variables for a property's colour: `--prop` (as chosen, for the dark
  * chrome), `--prop-ink` (dark, for text and ticks on white) and `--prop-wash`
  * (pale, behind a tag). Worked out here rather than with `color-mix()`, which
- * the 10.13 app's Chromium predates.
+ * the 10.13 app's Chromium predates. Memoised by hex colour so React renders
+ * share the same frozen style object.
  */
 export function propertyStyle(color: string): Record<string, string> {
-  return { '--prop': color, '--prop-ink': mix(color, [0, 0, 0], 0.55), '--prop-wash': mix(color, [255, 255, 255], 0.8) };
+  const key = color.toLowerCase();
+  let cached = styleCache.get(key);
+  if (!cached) {
+    cached = Object.freeze({
+      '--prop': color,
+      '--prop-ink': mix(color, [255, 255, 255], 0.38),
+      '--prop-wash': mix(color, [19, 22, 27], 0.82),
+    });
+    styleCache.set(key, cached);
+  }
+  return cached as Record<string, string>;
 }

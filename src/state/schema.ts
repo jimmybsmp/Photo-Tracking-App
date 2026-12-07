@@ -48,7 +48,14 @@ import { newId } from '@/lib/compat';
  * frame, centred. It frames the picture only; the stored photo is untouched.
  */
 
-export const SCHEMA_VERSION = 6;
+/*
+ * Version 7: each track carries `qcMarkupItems` (numbered vector drawings/pins
+ * on the photo linked to checkable reject notes) and `qcReadyForRecheck`
+ * (flagged by the retoucher once all reject items are fixed and the new
+ * version is uploaded for physical print recheck).
+ */
+
+export const SCHEMA_VERSION = 7;
 
 /* ------------------------------------------------------------------ *
  * Pipeline
@@ -60,7 +67,7 @@ export type PipelineStage = (typeof PIPELINE_STAGES)[number];
 
 export const STAGE_LABELS: Record<PipelineStage, string> = {
   retouched: 'Retouched',
-  qc: 'QC',
+  qc: 'QC OK',
   assembled: 'Assembled',
   submitted: 'Submitted',
   approved: 'Approved',
@@ -90,6 +97,133 @@ export type SelectType = 'main' | 'alt';
 /** A property's id — `mag` and `pr` for the two every project starts with. */
 export type Side = string;
 
+export type QcMarkupTool = 'pin' | 'circle' | 'rect' | 'arrow' | 'pen';
+
+export interface QcStroke {
+  tool: QcMarkupTool;
+  color: string;
+  /** Stroke thickness in 1000x1000 SVG units (e.g. 1.2 = XS, 2.0 = S, 3.2 = M, 5.0 = L). */
+  width?: number;
+  /** Normalized [x, y] coordinates in 0..1 image space. */
+  points: Array<[number, number]>;
+}
+
+export interface QcMarkupItem {
+  id: string;
+  /** 1-based callout number (#1, #2, #3...) shown on the photo and in the checklist. */
+  number: number;
+  /** Clear written instruction from QC for this numbered mark. */
+  note: string;
+  /** Vector strokes/pins drawn on the photo for this item. */
+  strokes: QcStroke[];
+  /** Normalized [x, y] in 0..1 where the #N badge sits on the photo. */
+  anchor: [number, number];
+  /** Point / badge scale multiplier (0.6 = XS, 0.8 = S, 1.0 = M, 1.25 = L). */
+  scale?: number;
+  /** Checked off by the retoucher once fixed. */
+  fixed: boolean;
+  fixedBy?: string;
+  fixedAt?: number;
+  createdAt: number;
+  createdBy?: string;
+}
+
+const VALID_MARKUP_TOOLS: readonly QcMarkupTool[] = ['pin', 'circle', 'rect', 'arrow', 'pen'];
+
+function clamp01(v: unknown, fallback = 0.5): number {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.min(1, Math.max(0, Math.round(n * 10000) / 10000)) : fallback;
+}
+
+export function normalizeQcMarkupItems(raw: unknown): QcMarkupItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: QcMarkupItem[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object') continue;
+    const r = item as Partial<QcMarkupItem>;
+    const rawStrokes = Array.isArray(r.strokes) ? r.strokes : [];
+    const strokes: QcStroke[] = [];
+    for (const s of rawStrokes) {
+      if (!s || typeof s !== 'object') continue;
+      const st = s as Partial<QcStroke>;
+      const tool: QcMarkupTool = VALID_MARKUP_TOOLS.includes(st.tool as QcMarkupTool)
+        ? (st.tool as QcMarkupTool)
+        : 'circle';
+      const color = typeof st.color === 'string' && st.color.trim() ? st.color.trim() : '#ef4444';
+      const rawW = Number(st.width);
+      const width = Number.isFinite(rawW) && rawW > 0 ? Math.min(16, Math.max(0.5, Math.round(rawW * 100) / 100)) : undefined;
+      const pts: Array<[number, number]> = [];
+      if (Array.isArray(st.points)) {
+        for (const pt of st.points) {
+          if (Array.isArray(pt) && pt.length >= 2) {
+            pts.push([clamp01(pt[0]), clamp01(pt[1])]);
+          }
+        }
+      }
+      if (pts.length > 0) strokes.push({ tool, color, ...(width !== undefined ? { width } : {}), points: pts });
+    }
+    const anchorRaw = Array.isArray(r.anchor) && r.anchor.length >= 2 ? r.anchor : strokes[0]?.points[0] ?? [0.5, 0.5];
+    const anchor: [number, number] = [clamp01(anchorRaw[0]), clamp01(anchorRaw[1])];
+    const rawScale = Number(r.scale);
+    const scale =
+      Number.isFinite(rawScale) && rawScale > 0
+        ? Math.min(2.5, Math.max(0.35, Math.round(rawScale * 100) / 100))
+        : undefined;
+    out.push({
+      id: typeof r.id === 'string' && r.id ? r.id : newId(),
+      number: Number.isFinite(Number(r.number)) && Number(r.number) > 0 ? Math.round(Number(r.number)) : out.length + 1,
+      note: String(r.note ?? ''),
+      strokes,
+      anchor,
+      ...(scale !== undefined ? { scale } : {}),
+      fixed: normalizeStage(r.fixed),
+      fixedBy: typeof r.fixedBy === 'string' && r.fixedBy ? r.fixedBy : undefined,
+      fixedAt: Number.isFinite(Number(r.fixedAt)) && Number(r.fixedAt) > 0 ? Number(r.fixedAt) : undefined,
+      createdAt: Number.isFinite(Number(r.createdAt)) ? Number(r.createdAt) : 0,
+      createdBy: typeof r.createdBy === 'string' && r.createdBy ? r.createdBy : undefined,
+    });
+  }
+  return out;
+}
+
+export interface RejectRoundEntry {
+  id: string;
+  /** Epoch ms when this rejection round started. */
+  at: number;
+  /** Whether this round was triggered by QC reject or Office reject. */
+  kind: 'qc' | 'office';
+  /** Reviewer who triggered the reject (e.g. QC lead or Executive). */
+  by: string;
+  /** Retoucher assigned on the track at the time of this reject. */
+  retoucher: string;
+  /** Combined summary of reject notes / markup instructions in this round. */
+  notes: string;
+  /** Number of markup pins in this round (for QC rejects). */
+  itemCount: number;
+}
+
+export function normalizeRejectHistory(raw: unknown): RejectRoundEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const out: RejectRoundEntry[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object') continue;
+    const r = item as Partial<RejectRoundEntry>;
+    const kind: 'qc' | 'office' = r.kind === 'office' ? 'office' : 'qc';
+    out.push({
+      id: typeof r.id === 'string' && r.id ? r.id : newId(),
+      at: Number.isFinite(Number(r.at)) ? Number(r.at) : 0,
+      kind,
+      by: typeof r.by === 'string' ? r.by.trim() : '',
+      retoucher: typeof r.retoucher === 'string' ? r.retoucher.trim() : '',
+      notes: typeof r.notes === 'string' ? r.notes.trim() : '',
+      itemCount: Number.isFinite(Number(r.itemCount)) && Number(r.itemCount) >= 0 ? Math.round(Number(r.itemCount)) : 0,
+    });
+  }
+  return out;
+}
+
 export interface Placement {
   /** Spread # for a magazine, Slide # for a press release — see `positionLabel`. */
   position: string;
@@ -103,8 +237,20 @@ export interface Track extends Placement {
   on: boolean;
   /** Sent back by QC. Flagged in bold red everywhere until someone clears it. */
   qcReject: boolean;
+  /** Optional general reject notes written by QC when a shot is on QC reject. */
+  qcRejectNotes: string;
+  /** Optional asset hash in `doc.assets` for a JPEG reference image showing QC reject points. */
+  qcRejectRefHash: string;
+  /** Structured numbered drawings/pins on the photo linked to checkable reject notes. */
+  qcMarkupItems: QcMarkupItem[];
+  /** Flagged by the retoucher once all QC reject items are fixed and the new file is uploaded for print recheck. */
+  qcReadyForRecheck: boolean;
   /** Sent back by the office. Same treatment, its own flag. */
   officeReject: boolean;
+  /** Optional notes written when a shot is on Office reject. */
+  officeRejectNotes: string;
+  /** Append-only log of every QC or Office rejection round on this track, preserved even after approval. */
+  rejectHistory: RejectRoundEntry[];
   /** How the photo is framed on the Layout page here; null shows the whole frame. */
   crop: Crop | null;
 }
@@ -142,7 +288,19 @@ export function emptyPlacement(): Placement {
   return { position: '', selectType: 'main', retoucher: '', pipeline: emptyPipeline() };
 }
 
-export const emptyTrack = (): Track => ({ ...emptyPlacement(), on: false, qcReject: false, officeReject: false, crop: null });
+export const emptyTrack = (): Track => ({
+  ...emptyPlacement(),
+  on: false,
+  qcReject: false,
+  qcRejectNotes: '',
+  qcRejectRefHash: '',
+  qcMarkupItems: [],
+  qcReadyForRecheck: false,
+  officeReject: false,
+  officeRejectNotes: '',
+  rejectHistory: [],
+  crop: null,
+});
 
 /* ------------------------------------------------------------------ *
  * Properties — where shots run
@@ -245,7 +403,13 @@ export const TRACK_FIELD_PATHS = [
   'selectType',
   'retoucher',
   'qcReject',
+  'qcRejectNotes',
+  'qcRejectRefHash',
+  'qcMarkupItems',
+  'qcReadyForRecheck',
   'officeReject',
+  'officeRejectNotes',
+  'rejectHistory',
   'crop',
   ...PIPELINE_STAGES.map((stage) => `pipeline.${stage}` as const),
 ] as const;
@@ -362,7 +526,12 @@ export function makeRow(id: string = newId()): ShotRow {
 
 /** A row's track in one property — an empty, off track if it has none yet. */
 export const trackOf = (row: ShotRow, side: Side): Track => row.tracks[side] ?? EMPTY_TRACK;
-const EMPTY_TRACK: Track = Object.freeze({ ...emptyTrack(), pipeline: Object.freeze(emptyPipeline()) }) as Track;
+const EMPTY_TRACK: Track = Object.freeze({
+  ...emptyTrack(),
+  pipeline: Object.freeze(emptyPipeline()),
+  qcMarkupItems: Object.freeze([]) as unknown as QcMarkupItem[],
+  rejectHistory: Object.freeze([]) as unknown as RejectRoundEntry[],
+}) as Track;
 
 /** Read a row field by its path, for generic merge/sort code. */
 export function getRowField(row: ShotRow, path: RowFieldPath): unknown {
@@ -383,8 +552,17 @@ export function setRowField(row: ShotRow, path: RowFieldPath, value: unknown): S
   let next: Track;
   if (parsed.field.startsWith('pipeline.')) {
     next = { ...track, pipeline: { ...track.pipeline, [parsed.field.slice(9)]: normalizeStage(value) } };
-  } else if (parsed.field === 'on' || parsed.field === 'qcReject' || parsed.field === 'officeReject') {
+  } else if (
+    parsed.field === 'on' ||
+    parsed.field === 'qcReject' ||
+    parsed.field === 'qcReadyForRecheck' ||
+    parsed.field === 'officeReject'
+  ) {
     next = { ...track, [parsed.field]: normalizeStage(value) };
+  } else if (parsed.field === 'qcMarkupItems') {
+    next = { ...track, qcMarkupItems: normalizeQcMarkupItems(value) };
+  } else if (parsed.field === 'rejectHistory') {
+    next = { ...track, rejectHistory: normalizeRejectHistory(value) };
   } else if (parsed.field === 'crop') {
     next = { ...track, crop: normalizeCrop(value) };
   } else if (parsed.field === 'selectType') {
@@ -416,7 +594,13 @@ export function normalizeRow(raw: unknown, fallbackId?: string): ShotRow {
     return {
       on,
       qcReject: normalizeStage(src.qcReject),
+      qcRejectNotes: String(src.qcRejectNotes ?? ''),
+      qcRejectRefHash: String(src.qcRejectRefHash ?? ''),
+      qcMarkupItems: normalizeQcMarkupItems(src.qcMarkupItems),
+      qcReadyForRecheck: normalizeStage(src.qcReadyForRecheck),
       officeReject: normalizeStage(src.officeReject),
+      officeRejectNotes: String(src.officeRejectNotes ?? ''),
+      rejectHistory: normalizeRejectHistory(src.rejectHistory),
       crop: normalizeCrop(src.crop),
       position: String(src.position ?? ''),
       selectType: src.selectType === 'alt' ? 'alt' : 'main',
@@ -553,6 +737,168 @@ export const defaultSheetConfig: SheetConfig = {
   showThumbnails: true,
 };
 
+export interface ElvisPreviewState {
+  /** Elvis's own version marker for the asset (version number / file date). */
+  version: string;
+  /** The picture key the preview was imported under. */
+  hash: string;
+}
+
+/** Deduplicate and clean a list of production staff / retoucher names. */
+export function normalizeStaffRoster(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+/** Union-merge two staff rosters (preserving existing casing). */
+export function mergeStaffRoster(a: readonly string[], b: readonly string[] | undefined): { roster: string[]; added: number } {
+  const base = normalizeStaffRoster(a);
+  if (!b || b.length === 0) return { roster: base, added: 0 };
+  const seen = new Set(base.map((n) => n.toLowerCase()));
+  const out = [...base];
+  let added = 0;
+  for (const item of normalizeStaffRoster(b)) {
+    const key = item.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(item);
+      added++;
+    }
+  }
+  return { roster: out, added };
+}
+
+export type ReviewNotificationKind = 'shot-ready' | 'fix-ready' | 'submitted' | 'custom';
+
+/**
+ * A review notification sent when a retoucher finishes a shot, completes a
+ * QC/Office reject fix, or explicitly pings the Executive council that a shot
+ * is ready for review. Travels in deltas and the Elvis shared file so remote
+ * Executive consoles receive a live popup alert.
+ */
+export interface ReviewNotification {
+  id: string;
+  rowId: string;
+  side: Side;
+  kind: ReviewNotificationKind;
+  title: string;
+  message: string;
+  sender: string;
+  senderDevice: string;
+  at: number;
+  acknowledged: boolean;
+  acknowledgedBy: string;
+  acknowledgedAt: number;
+  acknowledgedDevice: string;
+}
+
+export function normalizeNotification(raw: unknown, fallbackId?: string): ReviewNotification | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Partial<ReviewNotification>;
+  const id = typeof r.id === 'string' && r.id ? r.id : fallbackId || '';
+  const rowId = typeof r.rowId === 'string' ? r.rowId : '';
+  if (!id || !rowId) return null;
+  const kind: ReviewNotificationKind =
+    r.kind === 'shot-ready' || r.kind === 'fix-ready' || r.kind === 'submitted' || r.kind === 'custom'
+      ? r.kind
+      : 'shot-ready';
+  return {
+    id,
+    rowId,
+    side: typeof r.side === 'string' && r.side ? r.side : 'mag',
+    kind,
+    title: typeof r.title === 'string' ? r.title : 'Shot ready for review',
+    message: typeof r.message === 'string' ? r.message : '',
+    sender: typeof r.sender === 'string' ? r.sender : 'Production staff',
+    senderDevice: typeof r.senderDevice === 'string' ? r.senderDevice : '',
+    at: typeof r.at === 'number' && Number.isFinite(r.at) ? r.at : 0,
+    acknowledged: Boolean(r.acknowledged),
+    acknowledgedBy: typeof r.acknowledgedBy === 'string' ? r.acknowledgedBy : '',
+    acknowledgedAt: typeof r.acknowledgedAt === 'number' && Number.isFinite(r.acknowledgedAt) ? r.acknowledgedAt : 0,
+    acknowledgedDevice: typeof r.acknowledgedDevice === 'string' ? r.acknowledgedDevice : '',
+  };
+}
+
+export function normalizeNotifications(raw: unknown): Record<string, ReviewNotification> {
+  const out: Record<string, ReviewNotification> = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [id, val] of Object.entries(raw as Record<string, unknown>)) {
+    const n = normalizeNotification(val, id);
+    if (n) out[n.id] = n;
+  }
+  return out;
+}
+
+/** Merge two copies of a review notification across sites. */
+export function mergeNotification(a: ReviewNotification, b: ReviewNotification): ReviewNotification {
+  const newerSend = b.at > a.at || (b.at === a.at && b.senderDevice > a.senderDevice) ? b : a;
+  const aAckStamp = { t: a.acknowledgedAt, d: a.acknowledgedDevice };
+  const bAckStamp = { t: b.acknowledgedAt, d: b.acknowledgedDevice };
+  const newerAck = isNewerStamp(bAckStamp, aAckStamp) ? b : a;
+
+  // If the notification was re-triggered after it was previously acknowledged, it becomes unacknowledged again.
+  const isReTriggered = newerSend.at > newerAck.acknowledgedAt;
+  const acknowledged = isReTriggered ? false : newerAck.acknowledged;
+
+  if (
+    newerSend.title === a.title &&
+    newerSend.message === a.message &&
+    newerSend.sender === a.sender &&
+    newerSend.at === a.at &&
+    acknowledged === a.acknowledged &&
+    newerAck.acknowledgedBy === a.acknowledgedBy &&
+    newerAck.acknowledgedAt === a.acknowledgedAt &&
+    newerAck.acknowledgedDevice === a.acknowledgedDevice
+  ) {
+    return a;
+  }
+
+  return {
+    ...a,
+    kind: newerSend.kind,
+    title: newerSend.title,
+    message: newerSend.message,
+    sender: newerSend.sender,
+    senderDevice: newerSend.senderDevice,
+    at: newerSend.at,
+    acknowledged,
+    acknowledgedBy: isReTriggered ? '' : newerAck.acknowledgedBy,
+    acknowledgedAt: newerAck.acknowledgedAt,
+    acknowledgedDevice: newerAck.acknowledgedDevice,
+  };
+}
+
+export function mergeNotifications(
+  local: Record<string, ReviewNotification>,
+  incoming: Record<string, ReviewNotification> | undefined,
+): { notifications: Record<string, ReviewNotification>; changed: number } {
+  if (!incoming || Object.keys(incoming).length === 0) {
+    return { notifications: local, changed: 0 };
+  }
+  let out: Record<string, ReviewNotification> | null = null;
+  let changed = 0;
+  for (const [id, theirs] of Object.entries(incoming)) {
+    const ours = local[id];
+    const merged = ours ? mergeNotification(ours, theirs) : theirs;
+    if (merged === ours) continue;
+    out = out ?? { ...local };
+    out[id] = merged;
+    changed++;
+  }
+  return { notifications: out ?? local, changed };
+}
+
 export interface TrackerDocument {
   schemaVersion: number;
   header: Header;
@@ -578,13 +924,12 @@ export interface TrackerDocument {
   elvisPreviews: Record<string, ElvisPreviewState>;
   /** Where shots can run — see `PropertyDef`. Merged between sites like rows. */
   properties: Record<Side, PropertyDef>;
-}
-
-export interface ElvisPreviewState {
-  /** Elvis's own version marker for the asset (version number / file date). */
-  version: string;
-  /** The picture key the preview was imported under. */
-  hash: string;
+  /** Shared roster of signed-in production staff / retouchers across sites. */
+  staffRoster: string[];
+  /** Review notifications from retouchers/staff to the Executive council. */
+  notifications: Record<string, ReviewNotification>;
+  /** Custom team rules added to the Pre-QC Retoucher Watchlist. */
+  watchlistCustom?: string[];
 }
 
 export function emptyDocument(): TrackerDocument {
@@ -600,6 +945,9 @@ export function emptyDocument(): TrackerDocument {
     elvisFile: '',
     elvisPreviews: {},
     properties: defaultProperties(),
+    staffRoster: [],
+    notifications: {},
+    watchlistCustom: [],
   };
 }
 
@@ -673,6 +1021,9 @@ function hydrate(raw: Record<string, unknown>): TrackerDocument {
     elvisFile: typeof raw.elvisFile === 'string' ? raw.elvisFile : '',
     elvisPreviews: normalizePreviews(raw.elvisPreviews),
     properties: withRowProperties(raw.properties ? normalizeProperties(raw.properties) : defaultProperties(), rows),
+    staffRoster: normalizeStaffRoster(raw.staffRoster),
+    notifications: normalizeNotifications(raw.notifications),
+    watchlistCustom: normalizeStaffRoster(raw.watchlistCustom),
   };
 }
 
@@ -837,8 +1188,13 @@ function isUsage(v: unknown): v is V1Usage {
 export function pruneUnusedAssets(doc: TrackerDocument): TrackerDocument {
   const used = new Set<string>();
   for (const id of doc.rowIds) {
-    const hash = doc.rows[id]?.imageHash;
-    if (hash) used.add(hash);
+    const row = doc.rows[id];
+    if (!row) continue;
+    if (row.imageHash) used.add(row.imageHash);
+    for (const side in row.tracks) {
+      const refHash = row.tracks[side]?.qcRejectRefHash;
+      if (refHash) used.add(refHash);
+    }
   }
   const keys = Object.keys(doc.assets);
   if (keys.every((k) => used.has(k))) return doc;

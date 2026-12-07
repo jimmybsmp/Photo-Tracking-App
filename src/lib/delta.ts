@@ -4,8 +4,12 @@ import {
   isNewerStamp,
   isRowFieldPath,
   mergeComment,
+  mergeNotifications,
+  mergeStaffRoster,
+  normalizeNotifications,
   normalizeProperties,
   normalizeRow,
+  normalizeStaffRoster,
   setRowField,
   withLegacyFields,
   withRowProperties,
@@ -13,6 +17,7 @@ import {
   type FieldStamp,
   type Header,
   type PropertyDef,
+  type ReviewNotification,
   type ShotComment,
   type ShotRow,
   type TrackerDocument,
@@ -52,6 +57,12 @@ export interface DeltaFile {
   assets: Record<string, AssetMeta>;
   /** The project's properties (added in 0.5; absent from older deltas). */
   properties?: Record<string, PropertyDef>;
+  /** Shared production staff / retoucher roster. */
+  staffRoster?: string[];
+  /** Review notifications sent by retouchers to the Executive council. */
+  notifications?: Record<string, ReviewNotification>;
+  /** Custom team Pre-QC Watchlist rules. */
+  watchlistCustom?: string[];
 }
 
 export function isDeltaFile(raw: unknown): raw is DeltaFile {
@@ -82,6 +93,10 @@ export function buildDelta(doc: TrackerDocument, since: number): DeltaFile {
     if (!row || rowChangedAt(row) <= since) continue;
     rows[id] = withLegacyFields(row);
     if (row.imageHash) assetHashes.add(row.imageHash);
+    for (const side in row.tracks) {
+      const refHash = row.tracks[side]?.qcRejectRefHash;
+      if (refHash) assetHashes.add(refHash);
+    }
   }
 
   const deletedRowIds: Record<string, FieldStamp> = {};
@@ -91,6 +106,14 @@ export function buildDelta(doc: TrackerDocument, since: number): DeltaFile {
 
   const assets: Record<string, AssetMeta> = {};
   for (const hash of assetHashes) if (doc.assets[hash]) assets[hash] = doc.assets[hash];
+
+  const notifications: Record<string, ReviewNotification> = {};
+  for (const [id, n] of Object.entries(doc.notifications ?? {})) {
+    if (!rows[n.rowId] && !doc.rows[n.rowId]) continue;
+    if (Math.max(n.at, n.acknowledgedAt) > since) {
+      notifications[id] = n;
+    }
+  }
 
   return {
     kind: DELTA_KIND,
@@ -104,6 +127,9 @@ export function buildDelta(doc: TrackerDocument, since: number): DeltaFile {
     deletedRowIds,
     assets,
     properties: doc.properties,
+    staffRoster: doc.staffRoster,
+    notifications,
+    watchlistCustom: doc.watchlistCustom,
   };
 }
 
@@ -152,6 +178,8 @@ export interface MergeSummary {
   headerChanged: boolean;
   /** Property definitions added or changed. */
   propertiesChanged: number;
+  /** Review notifications added or acknowledged. */
+  notificationsChanged: number;
 }
 
 export const emptySummary = (): MergeSummary => ({
@@ -162,10 +190,11 @@ export const emptySummary = (): MergeSummary => ({
   commentsChanged: 0,
   headerChanged: false,
   propertiesChanged: 0,
+  notificationsChanged: 0,
 });
 
 export const summaryChanged = (s: MergeSummary) =>
-  s.rowsAdded + s.rowsUpdated + s.rowsDeleted + s.propertiesChanged > 0 || s.headerChanged;
+  s.rowsAdded + s.rowsUpdated + s.rowsDeleted + s.propertiesChanged + s.notificationsChanged > 0 || s.headerChanged;
 
 /** Merge a delta into a local document. Never mutates either input. */
 export function mergeDelta(local: TrackerDocument, delta: DeltaFile): { doc: TrackerDocument; summary: MergeSummary } {
@@ -240,5 +269,36 @@ export function mergeDelta(local: TrackerDocument, delta: DeltaFile): { doc: Tra
   summary.propertiesChanged = merged.changed;
   const properties = withRowProperties(merged.properties, rows);
 
-  return { doc: { ...local, header, headerTime, rows, rowIds, assets, deletedRowIds, properties }, summary };
+  const mergedStaff = mergeStaffRoster(local.staffRoster ?? [], delta.staffRoster ? normalizeStaffRoster(delta.staffRoster) : undefined);
+  const mergedWatchlist = mergeStaffRoster(
+    local.watchlistCustom ?? [],
+    delta.watchlistCustom ? normalizeStaffRoster(delta.watchlistCustom) : undefined,
+  );
+  const mergedNotifs = mergeNotifications(
+    local.notifications ?? {},
+    delta.notifications ? normalizeNotifications(delta.notifications) : undefined,
+  );
+  // Prune notifications for deleted rows
+  const notifications: Record<string, ReviewNotification> = {};
+  for (const [id, n] of Object.entries(mergedNotifs.notifications)) {
+    if (rows[n.rowId]) notifications[id] = n;
+  }
+  summary.notificationsChanged = mergedNotifs.changed;
+
+  return {
+    doc: {
+      ...local,
+      header,
+      headerTime,
+      rows,
+      rowIds,
+      assets,
+      deletedRowIds,
+      properties,
+      staffRoster: mergedStaff.roster,
+      notifications,
+      watchlistCustom: mergedWatchlist.roster,
+    },
+    summary,
+  };
 }

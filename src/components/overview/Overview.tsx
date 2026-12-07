@@ -17,6 +17,7 @@ import { useSyncStore } from '@/lib/elvis/autoSync';
 import { pct, timeAgo } from '@/lib/format';
 import { StageTrack } from '@/components/ui/StageTrack';
 import { useNow, useProperties } from '@/components/ui/hooks';
+import { useSortedNotifications } from '@/components/shell/ExecutiveNotifications';
 
 /**
  * The executive view: where the whole shoot stands, per property, and what
@@ -28,7 +29,6 @@ export function Overview({ onImport }: { onImport: () => void }) {
   const setFilters = useTrackerStore((s) => s.setFilters);
   const setView = useTrackerStore((s) => s.setView);
   const openRow = useTrackerStore((s) => s.openRow);
-  const now = useNow(30_000);
   const properties = useProperties();
   const openProperties = useUiStore((s) => s.openProperties);
 
@@ -37,6 +37,9 @@ export function Overview({ onImport }: { onImport: () => void }) {
   const workload = useMemo(() => retoucherWorkload(doc), [doc]);
   const activity = useMemo(() => recentActivity(doc, 14), [doc]);
   const shared = useMemo(() => doc.rowIds.filter((id) => doc.rows[id] && activeSides(doc.rows[id], properties).length > 1), [doc, properties]);
+  const { open: openNotifications } = useSortedNotifications();
+  const acknowledgeNotification = useTrackerStore((s) => s.acknowledgeNotification);
+  const setNotificationDrawerOpen = useUiStore((s) => s.setNotificationDrawerOpen);
 
   const showShots = (patch: Partial<typeof defaultFilters>) => {
     setFilters({ ...defaultFilters, ...patch });
@@ -66,6 +69,59 @@ export function Overview({ onImport }: { onImport: () => void }) {
     <div className="overview">
       <SyncLine />
 
+      {openNotifications.length > 0 && (
+        <section className="overview-exec-alerts">
+          <div className="overview-exec-alerts-head">
+            <div className="overview-exec-alerts-title">
+              <span className="exec-popup-live-dot" />
+              <h2>Ready for Executive Review</h2>
+              <span className="count">{openNotifications.length}</span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setNotificationDrawerOpen(true)}
+            >
+              Open Review Queue ({openNotifications.length})
+            </button>
+          </div>
+          <div className="overview-exec-alerts-grid">
+            {openNotifications.slice(0, 4).map((n) => {
+              const row = doc.rows[n.rowId];
+              const prop = properties.find((p) => p.id === n.side);
+              return (
+                <div key={n.id} className="overview-exec-alert-item" onClick={() => openRow(n.rowId)}>
+                  <Thumb doc={doc} hash={row?.imageHash ?? null} />
+                  <div className="overview-exec-alert-body">
+                    <div className="overview-exec-alert-top">
+                      <strong>{row?.shotNum || row?.elvisName || 'Shot'}</strong>
+                      {prop && (
+                        <span className="prop-pill" style={propertyStyle(prop.color) as CSSProperties}>
+                          {prop.short}
+                        </span>
+                      )}
+                      <span className="muted small">by {n.sender}</span>
+                    </div>
+                    <div className="overview-exec-alert-msg">{n.message || n.title}</div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      acknowledgeNotification(n.id, true);
+                    }}
+                    title="Dismiss alert"
+                  >
+                    ✓
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       <section className="kpis">
         <Kpi label="Shots" value={stats.total} onClick={() => showShots({})} />
         <Kpi label="Complete" value={`${stats.complete}`} sub={`${pct(stats.complete, stats.total)}%`} tone="good" onClick={() => showShots({ waitingOn: 'complete' })} />
@@ -83,6 +139,7 @@ export function Overview({ onImport }: { onImport: () => void }) {
             stats={stats.sides[p.id]}
             onStage={(stage) => showShots({ property: p.id, waitingOn: stage })}
             onAll={() => showShots({ property: p.id })}
+            onSelectRole={(role) => showShots({ property: p.id, select: role })}
           />
         ))}
       </section>
@@ -124,7 +181,10 @@ export function Overview({ onImport }: { onImport: () => void }) {
                       <td className="shared-thumb">
                         <Thumb doc={doc} hash={row.imageHash} />
                       </td>
-                      <td className="shared-name">{row.shotNum || row.elvisName || '—'}</td>
+                      <td className="shared-name">
+                        <div>{row.shotNum || row.elvisName || '—'}</div>
+                        {row.notes && <div className="shared-notes muted small">{row.notes}</div>}
+                      </td>
                       <td>
                         <div className="shared-tracks">
                           {properties
@@ -151,7 +211,7 @@ export function Overview({ onImport }: { onImport: () => void }) {
           ) : (
             <ul className="workload">
               {workload.map((w) => (
-                <li key={w.retoucher} onClick={() => showShots({ search: w.retoucher })}>
+                <li key={w.retoucher} onClick={() => showShots({ retoucher: w.retoucher })}>
                   <span className="workload-name">{w.retoucher}</span>
                   <span className="bar">
                     <span className="bar-fill" style={{ width: `${pct(w.assigned - w.remaining, w.assigned)}%` }} />
@@ -167,21 +227,27 @@ export function Overview({ onImport }: { onImport: () => void }) {
 
         <section className="panel">
           <h2>Recent activity</h2>
-          {activity.length === 0 ? (
-            <p className="muted">Changes appear here with who made them.</p>
-          ) : (
-            <ul className="activity">
-              {activity.map((a, i) => (
-                <li key={i} onClick={() => openRow(a.rowId)}>
-                  <strong>{a.who}</strong> {a.text}
-                  <span className="muted small"> · {timeAgo(a.at, now)}</span>
-                </li>
-              ))}
-            </ul>
-          )}
+          <ActivityList activity={activity} onOpen={openRow} />
         </section>
       </div>
     </div>
+  );
+}
+
+function ActivityList({ activity, onOpen }: { activity: ReturnType<typeof recentActivity>; onOpen: (rowId: string) => void }) {
+  const now = useNow(30_000);
+  if (activity.length === 0) {
+    return <p className="muted">Changes appear here with who made them.</p>;
+  }
+  return (
+    <ul className="activity">
+      {activity.map((a, i) => (
+        <li key={i} onClick={() => onOpen(a.rowId)}>
+          <strong>{a.who}</strong> {a.text}
+          <span className="muted small"> · {timeAgo(a.at, now)}</span>
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -234,11 +300,13 @@ function PropertyCard({
   stats,
   onStage,
   onAll,
+  onSelectRole,
 }: {
   prop: PropertyDef;
   stats: SideStats;
   onStage: (stage: PipelineStage) => void;
   onAll: () => void;
+  onSelectRole: (role: 'main' | 'alt') => void;
 }) {
   const percent = pct(stats.complete, stats.shots);
   return (
@@ -250,10 +318,30 @@ function PropertyCard({
       <div className="bar bar-lg">
         <span className="bar-fill" style={{ width: `${percent}%` }} />
       </div>
-      <p className="muted small">
-        {stats.complete} of {stats.shots} shots complete
-        {stats.stalled ? ` · ${stats.stalled} retouched, waiting on QC` : ''}
-      </p>
+      <div className="property-meta-row">
+        <p className="muted small">
+          {stats.complete} of {stats.shots} shots complete
+          {stats.stalled ? ` · ${stats.stalled} retouched, waiting on QC` : ''}
+        </p>
+        <div className="property-role-pills">
+          <button
+            type="button"
+            className="prop-role-pill prop-role-pill-main"
+            onClick={() => onSelectRole('main')}
+            title={`Show ${prop.name} Main Selects`}
+          >
+            {stats.mains} Select{stats.mains === 1 ? '' : 's'}
+          </button>
+          <button
+            type="button"
+            className="prop-role-pill prop-role-pill-alt"
+            onClick={() => onSelectRole('alt')}
+            title={`Show ${prop.name} Alt Shots`}
+          >
+            {stats.alts} Alt{stats.alts === 1 ? '' : 's'}
+          </button>
+        </div>
+      </div>
       {stats.rejected > 0 && <p className="reject-text">{stats.rejected} on reject</p>}
       <ul className="stage-funnel">
         {PIPELINE_STAGES.map((stage) => {
@@ -293,6 +381,7 @@ function AttentionRow({ item, doc, onOpen }: { item: AttentionItem; doc: Tracker
       <div className="attention-body">
         <span className="attention-shot">
           {row?.shotNum || row?.elvisName || 'Shot'}
+          {row?.notes && <span className="attention-desc"> — {row.notes}</span>}
           <span className={`kind-badge kind-${item.kind}`}>{KIND_LABEL[item.kind]}</span>
         </span>
         <span className="attention-text">{item.text}</span>
@@ -303,5 +392,5 @@ function AttentionRow({ item, doc, onOpen }: { item: AttentionItem; doc: Tracker
 
 function Thumb({ doc, hash }: { doc: TrackerDocument; hash: string | null }) {
   const url = hash ? doc.assets[hash]?.thumbUrl : undefined;
-  return url ? <img className="mini-thumb" src={url} alt="" /> : <span className="mini-thumb mini-thumb-empty" />;
+  return url ? <img className="mini-thumb" src={url} alt="" loading="lazy" decoding="async" /> : <span className="mini-thumb mini-thumb-empty" />;
 }
