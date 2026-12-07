@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { isDesktop } from '@/lib/desktop';
 import {
+  importOpticPlanFromElvis,
+  listOpticPlanElvisFiles,
   listSharedFiles,
   saveElvisConfig,
   shareProject,
@@ -9,9 +11,12 @@ import {
   testConnection,
   useSyncStore,
 } from '@/lib/elvis/autoSync';
+import { factsOf } from '@/lib/elvis/link';
 import { TRACKING_FOLDER, suggestTrackingPath, trackingPathProblem } from '@/lib/elvis/sharedFile';
 import { isConfigured, type ElvisConfig, type ElvisHit, type ElvisTestStep } from '@/lib/elvis/types';
+import { formatOpticPlanSummary, importOpticPlanFileAction } from '@/lib/fileActions';
 import { timeAgo } from '@/lib/format';
+import { toast } from '@/lib/toast';
 import { useTrackerStore } from '@/state/useTrackerStore';
 import { useNow } from '@/components/ui/hooks';
 import { Modal } from '@/components/ui/Modal';
@@ -35,6 +40,18 @@ export function ElvisPanel({ onClose }: { onClose: () => void }) {
           Elvis needs the desktop app — a page opened in a browser can't sign in to your DAM. Everything else works the
           same here, and File → Export / Import changes carries work between machines.
         </p>
+        <div className="row-gap" style={{ marginTop: 12 }}>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => {
+              onClose();
+              void importOpticPlanFileAction();
+            }}
+          >
+            Import OpticPlan layout (.json)…
+          </button>
+        </div>
       </Modal>
     );
   }
@@ -42,6 +59,7 @@ export function ElvisPanel({ onClose }: { onClose: () => void }) {
     <Modal onClose={onClose} title="WoodWing Elvis" wide>
       <ConnectionSection />
       <SharingSection />
+      <OpticPlanSection onDone={onClose} />
       <p className="muted small elvis-footnote">
         <strong>Linking shots:</strong> once a retoucher's first pass is in Elvis, they open the shot and, under Elvis,
         paste the asset's id or link (or find it by name). From then on the shot shows that asset's latest preview.
@@ -358,6 +376,153 @@ function StartOrJoin() {
         )}
       </div>
     </div>
+  );
+}
+
+const OPTICPLAN_FOLDER_KEY = 'phototrack.opticplanElvisFolder';
+
+function OpticPlanSection({ onDone }: { onDone: () => void }) {
+  const connected = useSyncStore((s) => isConfigured(s.config));
+  const [folder, setFolder] = useState(() => {
+    try {
+      return localStorage.getItem(OPTICPLAN_FOLDER_KEY) ?? '/Live Events';
+    } catch {
+      return '/Live Events';
+    }
+  });
+  const [files, setFiles] = useState<ElvisHit[] | null>(null);
+  const [searching, setSearching] = useState(false);
+  const [importingId, setImportingId] = useState<string | null>(null);
+  const [error, setError] = useState('');
+  const [resultNote, setResultNote] = useState('');
+
+  const find = async (searchAll = false) => {
+    const targetFolder = searchAll ? '' : folder.trim();
+    if (!searchAll) {
+      try {
+        localStorage.setItem(OPTICPLAN_FOLDER_KEY, targetFolder);
+      } catch {
+        /* ignore */
+      }
+    }
+    setSearching(true);
+    setError('');
+    setResultNote('');
+    try {
+      const res = await listOpticPlanElvisFiles(targetFolder);
+      if (res.ok) setFiles(res.hits ?? []);
+      else {
+        setFiles(null);
+        setError(res.error ?? 'Could not search Elvis for OpticPlan files.');
+      }
+    } finally {
+      setSearching(false);
+    }
+  };
+
+  const pullLayout = async (hit: ElvisHit) => {
+    setImportingId(hit.id);
+    setError('');
+    setResultNote('');
+    try {
+      const res = await importOpticPlanFromElvis(hit);
+      if (res.ok && res.summary) {
+        const msg = formatOpticPlanSummary(res.summary);
+        setResultNote(msg);
+        toast(msg, 'good', 5500);
+        if (res.summary.rowsAdded > 0) {
+          useTrackerStore.getState().setView('layout');
+        }
+      } else {
+        setError(res.error ?? 'Could not import that OpticPlan file.');
+      }
+    } finally {
+      setImportingId(null);
+    }
+  };
+
+  return (
+    <Section n={3} title="Import layout from OpticPlan">
+      <p className="muted small" style={{ marginTop: 0 }}>
+        Pulls Press release, Magazine, and custom publication layouts (slides, descriptions, and reference test frames)
+        exported by OpticPlan (<code>phototrack-manifest.json</code>, <code>*.phototrack.json</code>, or{' '}
+        <code>opticplan-live.json</code>). Re-importing updates slots in place without overwriting retouching progress.
+      </p>
+      {!connected ? (
+        <div className="row-gap">
+          <span className="muted small">Fill in the Elvis connection above, or import a local export:</span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => {
+              onDone();
+              void importOpticPlanFileAction();
+            }}
+          >
+            Import local .json…
+          </button>
+        </div>
+      ) : (
+        <>
+          <div className="row-gap">
+            <input
+              className="field"
+              value={folder}
+              placeholder="/Live Events (leave blank to search all of Elvis)"
+              onChange={(e) => setFolder(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && void find(false)}
+            />
+            <button type="button" className="btn" disabled={searching} onClick={() => void find(false)}>
+              {searching ? 'Searching…' : 'Find in folder'}
+            </button>
+            <button type="button" className="btn btn-ghost" disabled={searching} onClick={() => void find(true)}>
+              Search all Elvis
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={() => {
+                onDone();
+                void importOpticPlanFileAction();
+              }}
+            >
+              Local file…
+            </button>
+          </div>
+          {error && <p className="field-error small">{error}</p>}
+          {resultNote && <p className="notice small">{resultNote}</p>}
+          {files && files.length === 0 && (
+            <p className="muted small">
+              No OpticPlan exports found{folder.trim() ? ` under ${folder.trim()}` : ''}. Try “Search all Elvis” or
+              check the collection path configured in OpticPlan.
+            </p>
+          )}
+          {files && files.length > 0 && (
+            <ul className="file-list">
+              {files.map((f) => {
+                const facts = factsOf(f);
+                return (
+                  <li key={f.id}>
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div className="file-name">{facts.name}</div>
+                      {facts.folder && <div className="muted small">{facts.folder}</div>}
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={Boolean(importingId)}
+                      onClick={() => void pullLayout(f)}
+                    >
+                      {importingId === f.id ? 'Importing…' : 'Import layout'}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </>
+      )}
+    </Section>
   );
 }
 

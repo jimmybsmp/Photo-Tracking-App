@@ -17,10 +17,10 @@ import type { AssetMeta } from '@/state/schema';
  * the printed sheet. Neither needs the original megapixel count.
  */
 
-const THUMB_EDGE = 360;
-const REVIEW_EDGE = 1600;
-const REVIEW_QUALITY = 0.85;
-const THUMB_QUALITY = 0.8;
+const THUMB_EDGE = 480;
+const REVIEW_EDGE = 2400;
+const REVIEW_QUALITY = 0.88;
+const THUMB_QUALITY = 0.82;
 
 function readAsDataUrl(file: File | Blob): Promise<string> {
   return new Promise((resolve, reject) => {

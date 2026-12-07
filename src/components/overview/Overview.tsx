@@ -24,7 +24,15 @@ import { useSortedNotifications } from '@/components/shell/ExecutiveNotification
  * needs someone's attention right now. Every number is a way in — clicking
  * a stage, a shot, or a concern opens exactly those shots.
  */
-export function Overview({ onImport }: { onImport: () => void }) {
+export function Overview({
+  onImport,
+  onImportOpticPlan,
+  onOpenElvis,
+}: {
+  onImport: () => void;
+  onImportOpticPlan?: () => void;
+  onOpenElvis?: () => void;
+}) {
   const doc = useTrackerStore((s) => s.doc);
   const setFilters = useTrackerStore((s) => s.setFilters);
   const setView = useTrackerStore((s) => s.setView);
@@ -51,13 +59,24 @@ export function Overview({ onImport }: { onImport: () => void }) {
       <div className="overview overview-empty">
         <h1>No shots yet</h1>
         <p className="muted">
-          Drop photos onto the Shots tab, open a project, or connect to WoodWing Elvis to pull in a shoot.
+          Drop photos onto the window, import a Press Release &amp; Magazine layout from OpticPlan, or connect to
+          WoodWing Elvis.
         </p>
         <div className="row-gap">
           <button className="btn btn-primary" onClick={onImport}>
             Add photos…
           </button>
-          <button className="btn" onClick={() => setView('shots')}>
+          {onImportOpticPlan && (
+            <button className="btn" onClick={onImportOpticPlan}>
+              Import OpticPlan layout…
+            </button>
+          )}
+          {onOpenElvis && (
+            <button className="btn" onClick={onOpenElvis}>
+              Pull from Elvis…
+            </button>
+          )}
+          <button className="btn btn-ghost" onClick={() => setView('shots')}>
             Go to Shots
           </button>
         </div>

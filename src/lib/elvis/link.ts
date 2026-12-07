@@ -81,6 +81,69 @@ export function factsOf(hit: ElvisHit): AssetFacts {
 
 export const previewUrlOf = (hit: ElvisHit): string | null => hit.previewUrl || hit.thumbnailUrl || null;
 
+const WEB_ORIGINAL_EXT = /\.(jpe?g|png|webp|avif|gif)$/i;
+const MAX_DIM_RE = /maxWidth_(\d+)_maxHeight_(\d+)/i;
+
+export interface PreviewCandidate {
+  url: string;
+  tier: 'elvis-original' | 'elvis-highres' | 'elvis-preview';
+}
+
+/**
+ * Ordered list of image URLs to try when pulling a high-resolution preview
+ * from WoodWing Elvis / Assets for executive review & markup:
+ *  1. Original file when it is already a browser-decodable image (JPEG/PNG/WebP/AVIF/GIF).
+ *  2. Larger dynamic preview renditions (3200px, 2400px) synthesized from Elvis's
+ *     `/preview/...` URL so PSD/TIFF/RAW/EPS files don't get stuck on a tiny default preview.
+ *  3. Elvis's standard `previewUrl`.
+ *  4. Elvis's `thumbnailUrl` as last resort.
+ */
+export function highResPreviewCandidates(hit: ElvisHit): PreviewCandidate[] {
+  const out: PreviewCandidate[] = [];
+  const seen = new Set<string>();
+  const add = (url: string | undefined | null, tier: PreviewCandidate['tier']) => {
+    const trimmed = typeof url === 'string' ? url.trim() : '';
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    out.push({ url: trimmed, tier });
+  };
+
+  const facts = factsOf(hit);
+  if (hit.originalUrl && WEB_ORIGINAL_EXT.test(facts.name)) {
+    add(hit.originalUrl, 'elvis-original');
+  }
+
+  const preview = hit.previewUrl?.trim();
+  if (preview) {
+    const dimMatch = MAX_DIM_RE.exec(preview);
+    if (dimMatch) {
+      const curMax = Math.max(Number(dimMatch[1]) || 0, Number(dimMatch[2]) || 0);
+      for (const size of [3200, 2400]) {
+        if (size > curMax) {
+          add(preview.replace(MAX_DIM_RE, `maxWidth_${size}_maxHeight_${size}`), 'elvis-highres');
+        }
+      }
+    } else if (/\/preview\//i.test(preview)) {
+      // Standard Elvis / Assets dynamic preview path: /preview/<id>/previews/maxWidth_<N>_maxHeight_<N>.jpg
+      const m = /^(https?:\/\/[^/]+)?(\/.*?\/preview\/[^/?#]+)/i.exec(preview)
+        ?? /^(https?:\/\/[^/]+)?(\/preview\/[^/?#]+)/i.exec(preview);
+      if (m) {
+        const prefix = `${m[1] ?? ''}${m[2]}`;
+        for (const size of [3200, 2400]) {
+          add(`${prefix}/previews/maxWidth_${size}_maxHeight_${size}.jpg`, 'elvis-highres');
+        }
+      }
+    }
+    add(preview, 'elvis-preview');
+  }
+
+  if (hit.thumbnailUrl) {
+    add(hit.thumbnailUrl, 'elvis-preview');
+  }
+
+  return out;
+}
+
 /** Every linked asset id in the project, once each. */
 export function linkedAssetIds(doc: TrackerDocument): string[] {
   const ids = new Set<string>();

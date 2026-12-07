@@ -8,8 +8,14 @@ import { packDelta, unpackDelta } from '@/lib/projectFiles';
 import { useTrackerStore } from '@/state/useTrackerStore';
 import type { TrackerDocument } from '@/state/schema';
 import {
+  mergeOpticPlanPackage,
+  parseOpticPlanPayload,
+  type OpticPlanImportSummary,
+} from '@/lib/opticplanImport';
+import {
   applyPreviews,
   factsOf,
+  highResPreviewCandidates,
   linkRow,
   linkedAssetIds,
   planPreviews,
@@ -642,15 +648,28 @@ export interface HighResPreviewResult {
   ok: boolean;
   url?: string;
   revokeOnClose?: boolean;
-  source?: 'elvis-highres' | 'local';
+  source?: 'elvis-original' | 'elvis-highres' | 'elvis-preview' | 'local' | 'local-thumb';
   version?: string;
   fileName?: string;
+  width?: number;
+  height?: number;
   error?: string;
+}
+
+/** Probe a blob URL to confirm it decodes as a real image and measure its pixel dimensions. */
+function probeImageDimensions(url: string): Promise<{ width: number; height: number } | null> {
+  if (typeof Image === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve({ width: img.naturalWidth, height: img.naturalHeight });
+    img.onerror = () => resolve(null);
+    img.src = url;
+  });
 }
 
 /**
  * Pull the highest-resolution preview available for a shot from Elvis on
- * demand when QC or a retoucher opens the QC Light-Booth Markup Studio.
+ * demand when QC or an executive opens the Light-Booth Markup Studio.
  * Read-only: never writes to any photo asset in Elvis.
  */
 export async function fetchHighResElvisPreview(rowId: string): Promise<HighResPreviewResult> {
@@ -666,46 +685,56 @@ export async function fetchHighResElvisPreview(rowId: string): Promise<HighResPr
     if (found.ok && found.hits?.[0]) {
       const hit = found.hits[0];
       const facts = factsOf(hit);
-      const isWebOriginal = Boolean(hit.originalUrl && /\.(jpe?g|png|webp)$/i.test(facts.name));
-      const candidateUrls = [
-        ...(isWebOriginal && hit.originalUrl ? [hit.originalUrl] : []),
-        ...(hit.previewUrl ? [hit.previewUrl] : []),
-        ...(hit.thumbnailUrl ? [hit.thumbnailUrl] : []),
-      ];
+      const candidates = highResPreviewCandidates(hit);
 
-      for (const candidateUrl of candidateUrls) {
-        const image = await bridge.elvisFetchImage(config, candidateUrl);
-        if (image.ok && image.bytes && image.bytes.byteLength > 0) {
+      for (const candidate of candidates) {
+        const image = await bridge.elvisFetchImage(config, candidate.url);
+        if (!image.ok || !image.bytes || image.bytes.byteLength === 0) continue;
+
+        if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+          const blobUrl = URL.createObjectURL(
+            new Blob([image.bytes.slice().buffer as ArrayBuffer], { type: image.mime || 'image/jpeg' }),
+          );
+          const dims = await probeImageDimensions(blobUrl);
+          if (dims === null && typeof Image !== 'undefined') {
+            // Candidate wasn't browser-decodable — revoke and try the next candidate
+            URL.revokeObjectURL(blobUrl);
+            continue;
+          }
+
           const ver = versionOf(hit);
-          // Also keep the stored preview up to date if Elvis has a newer version
+          // Also keep the stored preview up to date if Elvis has a newer version or higher resolution
           try {
-            const held = useTrackerStore.getState().doc.elvisPreviews[hit.id];
-            if (!held || held.version !== ver) {
+            const curDoc = useTrackerStore.getState().doc;
+            const held = curDoc.elvisPreviews[hit.id];
+            const curAsset = row.imageHash ? curDoc.assets[row.imageHash] : undefined;
+            const isHigherRes =
+              dims != null &&
+              curAsset != null &&
+              Math.max(dims.width, dims.height) > Math.max(curAsset.width || 0, curAsset.height || 0);
+            if (!held || held.version !== ver || !curAsset?.reviewUrl || isHigherRes) {
               const asset = await io.importImageBytes(image.bytes, image.mime || 'image/jpeg', facts.name);
-              const curDoc = useTrackerStore.getState().doc;
-              const nextDoc = applyPreviews(curDoc, [hit], [{ assetId: hit.id, version: ver, asset }]);
-              if (nextDoc !== curDoc) applyRemote(nextDoc);
+              const latestDoc = useTrackerStore.getState().doc;
+              const nextDoc = applyPreviews(latestDoc, [hit], [{ assetId: hit.id, version: ver, asset }]);
+              if (nextDoc !== latestDoc) applyRemote(nextDoc);
             }
           } catch {
             // Ignore background thumbnail resize errors; the raw high-res blob is still returned below
           }
 
-          if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
-            const blobUrl = URL.createObjectURL(
-              new Blob([image.bytes.slice().buffer as ArrayBuffer], { type: image.mime || 'image/jpeg' }),
-            );
-            return {
-              ok: true,
-              url: blobUrl,
-              revokeOnClose: true,
-              source: 'elvis-highres',
-              version: ver,
-              fileName: facts.name,
-            };
-          }
+          return {
+            ok: true,
+            url: blobUrl,
+            revokeOnClose: true,
+            source: candidate.tier,
+            version: ver,
+            fileName: facts.name,
+            width: dims?.width,
+            height: dims?.height,
+          };
         }
       }
-      return { ok: false, error: 'Elvis returned no preview image for this asset.' };
+      return { ok: false, error: 'Elvis returned no decodable preview image for this asset.' };
     }
     if (!found.ok) {
       return { ok: false, error: found.error || 'Could not reach Elvis to pull high-res preview.' };
@@ -713,14 +742,24 @@ export async function fetchHighResElvisPreview(rowId: string): Promise<HighResPr
   }
 
   const localAsset = row.imageHash ? store.doc.assets[row.imageHash] : undefined;
-  const fallbackUrl = localAsset?.reviewUrl || localAsset?.thumbUrl;
-  if (fallbackUrl) {
+  if (localAsset?.reviewUrl) {
     return {
       ok: true,
-      url: fallbackUrl,
+      url: localAsset.reviewUrl,
       revokeOnClose: false,
       source: 'local',
-      fileName: localAsset?.fileName || row.elvisName || row.shotNum,
+      fileName: localAsset.fileName || row.elvisName || row.shotNum,
+      width: localAsset.width,
+      height: localAsset.height,
+    };
+  }
+  if (localAsset?.thumbUrl) {
+    return {
+      ok: true,
+      url: localAsset.thumbUrl,
+      revokeOnClose: false,
+      source: 'local-thumb',
+      fileName: localAsset.fileName || row.elvisName || row.shotNum,
     };
   }
   return {
@@ -736,6 +775,40 @@ export async function listSharedFiles(folder: string): Promise<ElvisFindResult> 
   const bridge = desktop();
   if (!bridge) return { ok: false, error: 'Elvis needs the desktop app.' };
   return bridge.elvisListFiles(useSyncStore.getState().config, folder);
+}
+
+/** Find OpticPlan layout exports (`phototrack-manifest.json`, `*.phototrack.json`, `opticplan-live.json`) in Elvis. */
+export async function listOpticPlanElvisFiles(folder: string): Promise<ElvisFindResult> {
+  const bridge = desktop();
+  if (!bridge) return { ok: false, error: 'Elvis needs the desktop app.' };
+  if (!bridge.elvisListOpticPlanFiles) {
+    return { ok: false, error: 'This desktop build does not support OpticPlan lookup yet.' };
+  }
+  return bridge.elvisListOpticPlanFiles(useSyncStore.getState().config, folder);
+}
+
+/** Download an OpticPlan export file from Elvis and merge its Press Release & Magazine layouts into this shoot. */
+export async function importOpticPlanFromElvis(
+  hit: ElvisHit,
+): Promise<{ ok: boolean; summary?: OpticPlanImportSummary; error?: string }> {
+  const bridge = desktop();
+  if (!bridge) return { ok: false, error: 'Elvis needs the desktop app.' };
+  const url = hit.originalUrl;
+  if (!url) return { ok: false, error: 'Elvis did not provide a download URL for that file.' };
+  const downloadedFile = await bridge.elvisDownload(useSyncStore.getState().config, url);
+  if (!downloadedFile.ok || !downloadedFile.bytes) {
+    return { ok: false, error: downloadedFile.error || 'Could not download the OpticPlan file from Elvis.' };
+  }
+  try {
+    const text = new TextDecoder().decode(downloadedFile.bytes);
+    const pkg = parseOpticPlanPayload(text);
+    const store = useTrackerStore.getState();
+    const { doc, summary } = await mergeOpticPlanPackage(store.doc, pkg);
+    store.applyMergedDoc(doc);
+    return { ok: true, summary };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Could not import that OpticPlan file.' };
+  }
 }
 
 /**

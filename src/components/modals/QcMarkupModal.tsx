@@ -153,10 +153,14 @@ export function QcMarkupModal() {
 
   // High-res Elvis preview state
   const [highResUrl, setHighResUrl] = useState<string | null>(null);
-  const [highResSource, setHighResSource] = useState<'elvis-highres' | 'local' | null>(null);
+  const [highResSource, setHighResSource] = useState<
+    'elvis-original' | 'elvis-highres' | 'elvis-preview' | 'local' | 'local-thumb' | null
+  >(null);
+  const [imageDims, setImageDims] = useState<{ width: number; height: number } | null>(null);
   const [loadingHighRes, setLoadingHighRes] = useState(false);
   const [highResError, setHighResError] = useState<string | null>(null);
   const blobUrlRef = useRef<string | null>(null);
+  const backdropDownRef = useRef(false);
 
   // Canvas interaction state
   const [tool, setTool] = useState<CanvasMode>('circle');
@@ -204,14 +208,22 @@ export function QcMarkupModal() {
           }
           setHighResUrl(res.url);
           setHighResSource(res.source ?? 'local');
+          if (res.width && res.height) {
+            setImageDims({ width: res.width, height: res.height });
+          }
           if (showToast) {
-            toast(
-              res.source === 'elvis-highres'
-                ? `Pulled high-res Elvis preview (${res.fileName || 'latest'})`
-                : 'Loaded local review preview',
-              'good',
-              2200,
-            );
+            const dimLabel = res.width && res.height ? ` · ${res.width}×${res.height}` : '';
+            const label =
+              res.source === 'elvis-original'
+                ? `Pulled full-res Elvis original (${res.fileName || 'latest'}${dimLabel})`
+                : res.source === 'elvis-highres'
+                  ? `Pulled high-res Elvis preview (${res.fileName || 'latest'}${dimLabel})`
+                  : res.source === 'elvis-preview'
+                    ? `Pulled Elvis preview (${res.fileName || 'latest'}${dimLabel})`
+                    : res.source === 'local-thumb'
+                      ? 'Only a synced thumbnail is available locally — link to Elvis for high-res'
+                      : `Loaded local review preview${dimLabel}`;
+            toast(label, res.source === 'local-thumb' ? 'info' : 'good', 2600);
           }
         } else {
           setHighResError(res.error ?? 'Could not load preview');
@@ -230,6 +242,10 @@ export function QcMarkupModal() {
     if (!target || !row) return;
     setZoom(1);
     setPan({ x: 0, y: 0 });
+    setHighResUrl(null);
+    setHighResSource(null);
+    setImageDims(null);
+    revokeCurrentBlob();
     void loadPreview(false);
     return () => {
       revokeCurrentBlob();
@@ -306,18 +322,18 @@ export function QcMarkupModal() {
     };
   }, [target, closeQcMarkup, drawTargetMode]);
 
-  if (!target || !row || !track || !prop) return null;
-
-  const displayUrl = highResUrl || localAsset?.reviewUrl || localAsset?.thumbUrl || null;
-  const items = track.qcMarkupItems;
-  const progress = qcMarkupProgress(row, side);
-  const stamp = row.fieldTimes[trackPath(side, 'qcReject')];
-
+  const items = track?.qcMarkupItems ?? [];
   const filteredItems = useMemo(() => {
     if (filterMode === 'open') return items.filter((i) => !i.fixed);
     if (filterMode === 'fixed') return items.filter((i) => i.fixed);
     return items;
   }, [items, filterMode]);
+
+  if (!target || !row || !track || !prop) return null;
+
+  const displayUrl = highResUrl || localAsset?.reviewUrl || localAsset?.thumbUrl || null;
+  const progress = qcMarkupProgress(row, side);
+  const stamp = row.fieldTimes[trackPath(side, 'qcReject')];
 
   /** Convert a mouse event on the SVG overlay to normalized [0..1, 0..1] coordinates. */
   const getNormalizedPoint = (e: { clientX: number; clientY: number }): [number, number] => {
@@ -746,9 +762,9 @@ export function QcMarkupModal() {
 
   const handleWheel = (e: ReactWheelEvent<HTMLDivElement>) => {
     e.preventDefault();
-    const delta = e.deltaY < 0 ? 0.2 : -0.2;
+    const delta = e.deltaY < 0 ? 0.25 : -0.25;
     setZoom((z) => {
-      const next = Math.min(4, Math.max(1, Math.round((z + delta) * 10) / 10));
+      const next = Math.min(6, Math.max(1, Math.round((z + delta) * 100) / 100));
       if (next === 1) setPan({ x: 0, y: 0 });
       return next;
     });
@@ -816,10 +832,24 @@ export function QcMarkupModal() {
   // Counter-scale factor so zooming in to 200%-300% keeps lines and badges crisp instead of huge
   const zoomCompensation = Math.pow(zoom, 0.55);
 
+  const isElvisHighRes =
+    highResSource === 'elvis-original' ||
+    highResSource === 'elvis-highres' ||
+    highResSource === 'elvis-preview';
+  const dimSuffix = imageDims ? ` · ${imageDims.width}×${imageDims.height}` : '';
+
   return (
     <div
       className="modal-backdrop qc-markup-backdrop no-print"
-      onClick={closeQcMarkup}
+      onMouseDown={(e) => {
+        backdropDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropDownRef.current && e.target === e.currentTarget) {
+          closeQcMarkup();
+        }
+        backdropDownRef.current = false;
+      }}
       role="dialog"
       aria-modal="true"
       aria-label="QC Light-Booth Markup & Retoucher Checklist"
@@ -857,15 +887,26 @@ export function QcMarkupModal() {
             {/* High-Res Elvis Source Status */}
             <div className="qc-elvis-status">
               <span
-                className={`qc-source-pill ${highResSource === 'elvis-highres' ? 'is-elvis' : 'is-local'}`}
+                className={`qc-source-pill ${isElvisHighRes ? 'is-elvis' : 'is-local'}`}
+                title={
+                  highResSource === 'local-thumb'
+                    ? 'Only a synced thumbnail is stored locally. Link this shot to Elvis to pull a full high-res review image.'
+                    : undefined
+                }
               >
                 {loadingHighRes
-                  ? '⟳ Pulling Elvis Preview…'
-                  : highResSource === 'elvis-highres'
-                    ? '✓ High-Res Elvis Preview'
-                    : row.elvisAssetId
-                      ? `Elvis Asset: ${row.elvisName || row.elvisAssetId}`
-                      : 'Local Review Preview'}
+                  ? '⟳ Pulling High-Res Preview…'
+                  : highResSource === 'elvis-original'
+                    ? `✓ Elvis Full-Res${dimSuffix}`
+                    : highResSource === 'elvis-highres'
+                      ? `✓ Elvis High-Res${dimSuffix}`
+                      : highResSource === 'elvis-preview'
+                        ? `✓ Elvis Preview${dimSuffix}`
+                        : highResSource === 'local-thumb'
+                          ? `⚠ Synced Thumb Only${dimSuffix}`
+                          : row.elvisAssetId
+                            ? `Elvis Asset: ${row.elvisName || row.elvisAssetId}${dimSuffix}`
+                            : `Local Review${dimSuffix}`}
               </span>
               {row.elvisAssetId && (
                 <button
@@ -875,7 +916,7 @@ export function QcMarkupModal() {
                   onClick={() => void loadPreview(true)}
                   title="Pull the latest high-resolution preview rendition from WoodWing Elvis"
                 >
-                  {loadingHighRes ? 'Pulling…' : '↻ Pull High-Res from Elvis'}
+                  {loadingHighRes ? 'Pulling…' : '↻ Pull High-Res'}
                 </button>
               )}
             </div>
@@ -1006,7 +1047,7 @@ export function QcMarkupModal() {
                   {hideMarks ? '👁 Hidden' : '👁 Hide (H)'}
                 </button>
                 <div className="qc-zoom-pills">
-                  {[1, 1.5, 2, 3].map((z) => (
+                  {[1, 1.5, 2, 3, 4].map((z) => (
                     <button
                       key={z}
                       type="button"
@@ -1049,6 +1090,12 @@ export function QcMarkupModal() {
                     alt={row.shotNum || 'Shot preview'}
                     className="qc-canvas-img"
                     draggable={false}
+                    onLoad={(e) => {
+                      const img = e.currentTarget;
+                      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                        setImageDims({ width: img.naturalWidth, height: img.naturalHeight });
+                      }
+                    }}
                   />
                   <svg
                     ref={svgRef}

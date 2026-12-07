@@ -66,6 +66,11 @@ function compileQuery(q) {
   if (!clauses.length || re.lastIndex < query.length) throw new Error(`mock can't parse query: ${query}`);
   return (asset) =>
     clauses.some(({ field, exact, prefix }) => {
+      if (field === 'ancestorPaths') {
+        const fp = String(asset.metadata.folderPath ?? '');
+        const want = String(exact ?? prefix ?? '').replace(/\/+$/, '');
+        return fp === want || fp.startsWith(`${want}/`);
+      }
       const value = field === 'id' ? asset.id : String(asset.metadata[field] ?? '');
       const ci = field === 'name' || field === 'filename';
       const a = ci ? value.toLowerCase() : value;
