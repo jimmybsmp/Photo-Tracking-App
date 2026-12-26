@@ -1241,41 +1241,67 @@ async function main() {
         shotOutlineStatus(useTrackerStore.getState().doc.rows[rId], 'mag').color === '#f59e0b',
     );
 
-    // Slot Page Preview template + replaceable photo box: pruneUnusedAssets, delta sync, and Elvis sharedFile sync
-    const pageAsset = fakeAsset('Spread_03_mockup.jpg', new Uint8Array([77, 88, 99]));
+    // Slot Page Preview template + replaceable photo box + PNG alpha overlay layerMode
+    const pageAsset = fakeAsset('Spread_03_overlay.png', new Uint8Array([77, 88, 99]));
     const beforeDoc = useTrackerStore.getState().doc;
-    store.setSlotTemplate('mag', '3', { image: pageAsset, box: { x: 10, y: 12, w: 45, h: 76 } });
+    store.setSlotTemplate('mag', '3', {
+      image: pageAsset,
+      box: { x: 10, y: 12, w: 45, h: 76 },
+      layerMode: 'overlay',
+    });
     const afterDoc = useTrackerStore.getState().doc;
     const tKey = slotTemplateKey('mag', '3');
     const tpl = afterDoc.slotTemplates[tKey];
     check(
-      'setSlotTemplate stores page mockup asset + replaceable box and pruneUnusedAssets keeps its image',
-      Boolean(tpl && tpl.imageHash === pageAsset.hash && tpl.box?.w === 45 && pruneUnusedAssets(afterDoc).assets[pageAsset.hash]),
+      'setSlotTemplate stores page mockup asset, replaceable box, and overlay layerMode while pruneUnusedAssets keeps its image',
+      Boolean(
+        tpl &&
+          tpl.imageHash === pageAsset.hash &&
+          tpl.box?.w === 45 &&
+          tpl.layerMode === 'overlay' &&
+          pruneUnusedAssets(afterDoc).assets[pageAsset.hash],
+      ),
       tpl,
     );
 
-    // Delta round-trip carries slot template + asset
+    // Delta round-trip carries slot template, layerMode, and asset
     const delta = buildDelta(afterDoc, beforeDoc);
     const mergedDelta = mergeDelta(beforeDoc, delta);
     check(
-      'buildDelta + mergeDelta syncs slotTemplates and page background asset across sites',
+      'buildDelta + mergeDelta syncs slotTemplates (including overlay layerMode) and asset across sites',
       mergedDelta.summary.slotTemplatesChanged === 1 &&
         mergedDelta.doc.slotTemplates[tKey]?.imageHash === pageAsset.hash &&
         mergedDelta.doc.slotTemplates[tKey]?.box?.h === 76 &&
+        mergedDelta.doc.slotTemplates[tKey]?.layerMode === 'overlay' &&
         Boolean(mergedDelta.doc.assets[pageAsset.hash]),
       mergedDelta.summary,
     );
 
-    // Elvis sharedFile round-trip carries slotTemplates & retains reviewUrl for crisp page mockups
-    const sp = sharedPayload(afterDoc);
-    const pp = photosPayload(afterDoc);
+    // Flipping layerMode back to 'background' also propagates via delta merge
+    const beforeFlip = useTrackerStore.getState().doc;
+    store.setSlotTemplate('mag', '3', { layerMode: 'background' });
+    const afterFlip = useTrackerStore.getState().doc;
+    const flipMerged = mergeDelta(beforeFlip, buildDelta(afterFlip, beforeFlip));
+    check(
+      'switching layerMode between overlay and background merges cleanly across sites',
+      flipMerged.summary.slotTemplatesChanged === 1 &&
+        flipMerged.doc.slotTemplates[tKey]?.layerMode === 'background',
+      flipMerged.summary,
+    );
+
+    // Switch back to overlay and verify Elvis sharedFile sync
+    store.setSlotTemplate('mag', '3', { layerMode: 'overlay' });
+    const overlayDoc = useTrackerStore.getState().doc;
+    const sp = sharedPayload(overlayDoc);
+    const pp = photosPayload(overlayDoc);
     const remoteBase = emptyDocument();
     const afterShared = mergeShared(remoteBase, [sp]).doc;
     const afterPhotos = mergePhotos(afterShared, [pp]).doc;
     check(
-      'Elvis sharedFile sync delivers slotTemplates and keeps high-res reviewUrl on page layout mockups',
+      'Elvis sharedFile sync delivers slotTemplates with layerMode and keeps high-res reviewUrl on page layout mockups',
       afterPhotos.slotTemplates[tKey]?.imageHash === pageAsset.hash &&
         afterPhotos.slotTemplates[tKey]?.box?.x === 10 &&
+        afterPhotos.slotTemplates[tKey]?.layerMode === 'overlay' &&
         Boolean(afterPhotos.assets[pageAsset.hash]?.reviewUrl),
       { tpl: afterPhotos.slotTemplates[tKey], asset: afterPhotos.assets[pageAsset.hash] },
     );
@@ -1284,7 +1310,7 @@ async function main() {
     store.setSlotTemplate('mag', '3', { clear: true });
     const clearedDoc = useTrackerStore.getState().doc;
     check(
-      'clearing a slot template prunes its unused background image asset',
+      'clearing a slot template prunes its unused background/overlay image asset',
       clearedDoc.slotTemplates[tKey]?.imageHash === '' && !clearedDoc.assets[pageAsset.hash],
       clearedDoc.slotTemplates[tKey],
     );

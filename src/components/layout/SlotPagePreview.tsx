@@ -6,7 +6,7 @@ import {
   type DragEvent as ReactDragEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
-import { Crop as CropIcon, ImagePlus, Trash2, X } from 'lucide-react';
+import { Crop as CropIcon, ImagePlus, Layers, Trash2, X } from 'lucide-react';
 import { useTrackerStore } from '@/state/useTrackerStore';
 import { isSideComplete } from '@/state/selectors';
 import {
@@ -19,8 +19,9 @@ import {
   type ShotRow,
   type Side,
   type SlotBox,
+  type SlotTemplateLayerMode,
 } from '@/state/schema';
-import { importImageFile } from '@/lib/images';
+import { detectImageAlpha, importImageFile } from '@/lib/images';
 import { toast } from '@/lib/toast';
 
 export type ShotOutlineId = 'none' | 'qc-ok' | 'final-ok' | 'reject' | 'reqc';
@@ -98,12 +99,16 @@ export function placement(crop: Crop | null, frameW: number, frameH: number, nat
 }
 
 /**
- * Renders a page layout background image with a shot composited (and optionally
- * live-cropped) directly inside the slot's replaceable photo box.
+ * Renders a slot page template together with a shot photo cropped inside the
+ * replaceable photo box. Supports two layer orders:
+ * - 'background' (default): Template sits behind, shot photo sits ON TOP inside the box.
+ * - 'overlay': Shot photo sits behind inside the box, transparent PNG template sits ON TOP
+ *              so mastheads, text, frames, or alpha cutouts cleanly overlap the photo.
  */
 export function CompositePageFrame({
   bgAsset,
   box,
+  layerMode = 'background',
   shotUrl,
   shotAsset,
   crop,
@@ -111,11 +116,13 @@ export function CompositePageFrame({
   onCommitCrop,
   highResBg = false,
   showBoxOutline = false,
+  showCheckerboard = false,
   className = '',
   style,
 }: {
   bgAsset: AssetMeta;
   box: SlotBox | null;
+  layerMode?: SlotTemplateLayerMode;
   shotUrl?: string;
   shotAsset?: AssetMeta;
   crop: Crop | null;
@@ -123,6 +130,7 @@ export function CompositePageFrame({
   onCommitCrop?: (crop: Crop, typing?: boolean) => void;
   highResBg?: boolean;
   showBoxOutline?: boolean;
+  showCheckerboard?: boolean;
   className?: string;
   style?: CSSProperties;
 }) {
@@ -230,57 +238,94 @@ export function CompositePageFrame({
   const bgUrl = highResBg ? bgAsset.reviewUrl || bgAsset.thumbUrl : bgAsset.reviewUrl || bgAsset.thumbUrl;
   const aspectRatio = bgNatural ? `${bgNatural.w} / ${bgNatural.h}` : '16 / 10';
   const placed = place(crop);
+  const isOverlay = layerMode === 'overlay';
+
+  const templateImg = (
+    <img
+      src={bgUrl}
+      alt=""
+      draggable={false}
+      className={isOverlay ? 'comp-page-overlay' : 'comp-page-bg'}
+      onLoad={(e) => {
+        if (e.currentTarget.naturalWidth > 0) {
+          setBgDim({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight });
+        }
+      }}
+    />
+  );
+
+  const photoBoxEl = box && (
+    <div
+      ref={boxRef}
+      className={[
+        'comp-page-box',
+        isOverlay ? 'comp-page-box-under' : 'comp-page-box-over',
+        editing ? 'comp-page-box-editing' : '',
+        showBoxOutline ? 'comp-page-box-outlined' : '',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+      style={{
+        left: `${box.x}%`,
+        top: `${box.y}%`,
+        width: `${box.w}%`,
+        height: `${box.h}%`,
+      }}
+      onPointerDown={onDown}
+      onPointerMove={onMove}
+      onPointerUp={onUp}
+      onPointerCancel={onUp}
+      title={
+        editing
+          ? isOverlay
+            ? 'Drag to reposition photo behind PNG overlay · scroll to zoom'
+            : 'Drag to reposition photo · scroll to zoom inside layout box'
+          : undefined
+      }
+    >
+      {shotUrl ? (
+        <img
+          ref={imgRef}
+          src={shotUrl}
+          alt=""
+          draggable={false}
+          className={placed ? 'comp-page-shot lc-placed' : 'comp-page-shot comp-page-shot-cover'}
+          style={placed?.style}
+          onLoad={(e) => {
+            if (e.currentTarget.naturalWidth > 0) {
+              setShotDim({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight });
+            }
+          }}
+        />
+      ) : (
+        <div className="comp-page-box-empty">Photo box</div>
+      )}
+    </div>
+  );
 
   return (
     <div
-      className={`comp-page-frame ${editing ? 'comp-page-editing' : ''} ${className}`}
+      className={[
+        'comp-page-frame',
+        isOverlay ? 'comp-page-frame-overlay' : 'comp-page-frame-bg',
+        showCheckerboard && isOverlay ? 'comp-page-checkerboard' : '',
+        editing ? 'comp-page-editing' : '',
+        className,
+      ]
+        .filter(Boolean)
+        .join(' ')}
       style={{ aspectRatio, ...style }}
     >
-      <img
-        src={bgUrl}
-        alt=""
-        draggable={false}
-        className="comp-page-bg"
-        onLoad={(e) => {
-          if (e.currentTarget.naturalWidth > 0) {
-            setBgDim({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight });
-          }
-        }}
-      />
-      {box && (
-        <div
-          ref={boxRef}
-          className={`comp-page-box ${editing ? 'comp-page-box-editing' : ''} ${showBoxOutline ? 'comp-page-box-outlined' : ''}`}
-          style={{
-            left: `${box.x}%`,
-            top: `${box.y}%`,
-            width: `${box.w}%`,
-            height: `${box.h}%`,
-          }}
-          onPointerDown={onDown}
-          onPointerMove={onMove}
-          onPointerUp={onUp}
-          onPointerCancel={onUp}
-          title={editing ? 'Drag to reposition photo · scroll to zoom inside layout box' : undefined}
-        >
-          {shotUrl ? (
-            <img
-              ref={imgRef}
-              src={shotUrl}
-              alt=""
-              draggable={false}
-              className={placed ? 'comp-page-shot lc-placed' : 'comp-page-shot comp-page-shot-cover'}
-              style={placed?.style}
-              onLoad={(e) => {
-                if (e.currentTarget.naturalWidth > 0) {
-                  setShotDim({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight });
-                }
-              }}
-            />
-          ) : (
-            <div className="comp-page-box-empty">Photo box</div>
-          )}
-        </div>
+      {isOverlay ? (
+        <>
+          {photoBoxEl}
+          {templateImg}
+        </>
+      ) : (
+        <>
+          {templateImg}
+          {photoBoxEl}
+        </>
       )}
     </div>
   );
@@ -288,8 +333,9 @@ export function CompositePageFrame({
 
 /**
  * Left-column page layout preview shown directly underneath a slot's Spread / Slide heading.
- * Lets the user attach a page mockup image (drop or click) and define a replaceable photo box
- * so every shot and Alt on that line renders right inside the real page layout.
+ * Supports both:
+ * - Background layout images (photo placed on top inside the replaceable box)
+ * - Transparent PNG overlays with alpha channels (PNG placed on top of the photo)
  */
 export function SlotPagePreview({
   prop,
@@ -318,6 +364,8 @@ export function SlotPagePreview({
 
   if (!position.trim()) return null;
 
+  const layerMode: SlotTemplateLayerMode = template?.layerMode === 'overlay' ? 'overlay' : 'background';
+
   const handleFile = async (file: File | undefined) => {
     if (!file) return;
     if (!file.type.startsWith('image/') && !/\.(jpe?g|png|webp|gif|bmp|avif)$/i.test(file.name)) {
@@ -326,18 +374,35 @@ export function SlotPagePreview({
     }
     setBusy(true);
     try {
-      const asset = await importImageFile(file, useTrackerStore.getState().doc.assets);
-      const existingBox = template?.box ?? { x: 14, y: 14, w: 72, h: 72 };
-      setSlotTemplate(prop.id, position, { image: asset, box: existingBox });
+      const [asset, hasAlpha] = await Promise.all([
+        importImageFile(file, useTrackerStore.getState().doc.assets),
+        detectImageAlpha(file),
+      ]);
+      const detectedMode: SlotTemplateLayerMode = hasAlpha ? 'overlay' : 'background';
+      const defaultBox: SlotBox = hasAlpha ? { x: 0, y: 0, w: 100, h: 100 } : { x: 14, y: 14, w: 72, h: 72 };
+      const nextBox = template?.box ?? defaultBox;
+      setSlotTemplate(prop.id, position, { image: asset, box: nextBox, layerMode: detectedMode });
       if (!template?.box) {
         setBoxEditorOpen(true);
       }
-      toast(`Updated page preview for ${prop.positionLabel.replace(/\s*#$/, '')} ${position}`, 'good', 2400);
+      const posName = `${prop.positionLabel.replace(/\s*#$/, '')} ${position}`;
+      toast(
+        hasAlpha
+          ? `PNG alpha detected — set as Overlay on top of photo (${posName})`
+          : `Set background page layout (${posName})`,
+        'good',
+        2800,
+      );
     } catch {
       toast(`Could not read ${file.name}`, 'bad');
     } finally {
       setBusy(false);
     }
+  };
+
+  const toggleLayerMode = () => {
+    const nextMode: SlotTemplateLayerMode = layerMode === 'overlay' ? 'background' : 'overlay';
+    setSlotTemplate(prop.id, position, { layerMode: nextMode });
   };
 
   const onDragOver = (e: ReactDragEvent) => {
@@ -389,11 +454,12 @@ export function SlotPagePreview({
           <div
             className="slot-page-thumb-wrap"
             onClick={() => setBoxEditorOpen(true)}
-            title="Click to adjust the replaceable photo box on this page layout"
+            title="Click to adjust the replaceable photo box or layer order on this page layout"
           >
             <CompositePageFrame
               bgAsset={bgAsset}
               box={template?.box ?? null}
+              layerMode={layerMode}
               shotUrl={previewUrl}
               shotAsset={previewAsset}
               crop={previewCrop}
@@ -402,13 +468,29 @@ export function SlotPagePreview({
             {previewLabel && (
               <span className="slot-page-live-pill no-print">{previewLabel}</span>
             )}
+            <button
+              type="button"
+              className={`slot-page-layer-pill no-print ${layerMode === 'overlay' ? 'is-overlay' : ''}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleLayerMode();
+              }}
+              title={
+                layerMode === 'overlay'
+                  ? 'Transparent PNG is ON TOP of photo — click to switch to Photo on Top'
+                  : 'Photo is ON TOP of background — click to switch to PNG Overlay on Top'
+              }
+            >
+              <Layers size={9} />
+              <span>{layerMode === 'overlay' ? 'PNG Over' : 'BG Layer'}</span>
+            </button>
           </div>
           <div className="slot-page-controls no-print">
             <button
               type="button"
               className="slot-page-btn slot-page-btn-primary"
               onClick={() => setBoxEditorOpen(true)}
-              title="Draw or resize the replaceable photo box on this page"
+              title="Draw or resize the replaceable photo box and choose background vs PNG alpha overlay"
             >
               <CropIcon size={11} />
               <span>{template?.box ? 'Edit Box' : 'Set Box'}</span>
@@ -418,7 +500,7 @@ export function SlotPagePreview({
               className="slot-page-btn"
               disabled={busy}
               onClick={() => fileRef.current?.click()}
-              title="Replace page layout background image"
+              title="Replace page background or transparent PNG overlay image"
             >
               <ImagePlus size={11} />
               <span>Page</span>
@@ -439,11 +521,11 @@ export function SlotPagePreview({
           className="slot-page-dropzone no-print"
           disabled={busy}
           onClick={() => fileRef.current?.click()}
-          title="Drop a page spread or slide mockup here (or click) so every shot & Alt previews right inside the page"
+          title="Drop a page background JPEG or transparent PNG overlay here (or click) so every shot & Alt previews right inside the page"
         >
           <ImagePlus size={16} strokeWidth={1.8} />
           <span>{busy ? 'Loading page…' : 'Page preview'}</span>
-          <span className="slot-page-drop-hint">Drop or click</span>
+          <span className="slot-page-drop-hint">BG or alpha PNG</span>
         </button>
       )}
 
@@ -452,13 +534,14 @@ export function SlotPagePreview({
           prop={prop}
           position={position}
           bgAsset={bgAsset}
-          initialBox={template?.box ?? { x: 14, y: 14, w: 72, h: 72 }}
+          initialBox={template?.box ?? (layerMode === 'overlay' ? { x: 0, y: 0, w: 100, h: 100 } : { x: 14, y: 14, w: 72, h: 72 })}
+          initialLayerMode={layerMode}
           previewUrl={previewUrl}
           previewAsset={previewAsset}
           previewCrop={previewCrop}
           onReplacePage={() => fileRef.current?.click()}
-          onSave={(box) => {
-            setSlotTemplate(prop.id, position, { box });
+          onSave={(box, nextMode) => {
+            setSlotTemplate(prop.id, position, { box, layerMode: nextMode });
             setBoxEditorOpen(false);
           }}
           onClose={() => setBoxEditorOpen(false)}
@@ -481,6 +564,7 @@ function SlotBoxEditorModal({
   position,
   bgAsset,
   initialBox,
+  initialLayerMode,
   previewUrl,
   previewAsset,
   previewCrop,
@@ -492,18 +576,25 @@ function SlotBoxEditorModal({
   position: string;
   bgAsset: AssetMeta;
   initialBox: SlotBox;
+  initialLayerMode: SlotTemplateLayerMode;
   previewUrl?: string;
   previewAsset?: AssetMeta;
   previewCrop: Crop | null;
   onReplacePage: () => void;
-  onSave: (box: SlotBox) => void;
+  onSave: (box: SlotBox, layerMode: SlotTemplateLayerMode) => void;
   onClose: () => void;
 }) {
   const [box, setBox] = useState<SlotBox>(initialBox);
+  const [layerMode, setLayerMode] = useState<SlotTemplateLayerMode>(initialLayerMode);
   const [showPhotoPreview, setShowPhotoPreview] = useState(true);
   const stageRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<BoxDragMode | null>(null);
   const backdropDownRef = useRef(false);
+
+  // If the user replaces the template image while the modal is open, keep layerMode synced to the newly detected mode.
+  useEffect(() => {
+    setLayerMode(initialLayerMode);
+  }, [bgAsset.hash, initialLayerMode]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -512,12 +603,12 @@ function SlotBoxEditorModal({
         onClose();
       } else if (e.key === 'Enter') {
         e.preventDefault();
-        onSave(box);
+        onSave(box, layerMode);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [box, onClose, onSave]);
+  }, [box, layerMode, onClose, onSave]);
 
   const toPct = (clientX: number, clientY: number): [number, number] => {
     const el = stageRef.current;
@@ -585,7 +676,6 @@ function SlotBoxEditorModal({
       return;
     }
 
-    // Resize from corner handle
     const { orig, corner } = d;
     let left = orig.x;
     let top = orig.y;
@@ -632,10 +722,11 @@ function SlotBoxEditorModal({
       >
         <div className="modal-head">
           <div>
-            <h2>Replaceable Photo Box — {posTitle}</h2>
+            <h2>Page Layout &amp; Photo Box — {posTitle}</h2>
             <p className="muted small">
-              Drag anywhere on the page to draw the photo opening, drag inside to move it, or pull the corners to fit.
-              Every Select and Alt on this row will drop straight into this box.
+              {layerMode === 'overlay'
+                ? 'PNG Overlay on Top: your transparent PNG (masthead, text, cutout) sits OVER the photo. Size the box where the photo should appear behind it.'
+                : 'Photo on Top: your page layout sits in the background and each shot & Alt drops ON TOP inside the blue photo opening.'}
             </p>
           </div>
           <button type="button" className="icon-btn" onClick={onClose} title="Close (Esc)">
@@ -644,12 +735,31 @@ function SlotBoxEditorModal({
         </div>
 
         <div className="slot-box-editor-toolbar">
+          <div className="segmented segmented-sm" role="group" aria-label="Template layer order">
+            <button
+              type="button"
+              className={layerMode === 'background' ? 'seg-active' : ''}
+              onClick={() => setLayerMode('background')}
+              title="Template image is a background layer; the shot photo sits ON TOP inside the box"
+            >
+              <Layers size={11} /> Photo on Top (BG)
+            </button>
+            <button
+              type="button"
+              className={layerMode === 'overlay' ? 'seg-active' : ''}
+              onClick={() => setLayerMode('overlay')}
+              title="Template is a transparent PNG with alpha channel; it sits ON TOP of the shot photo"
+            >
+              <Layers size={11} /> PNG Overlay on Top
+            </button>
+          </div>
+
           <button
             type="button"
             className={`btn btn-sm ${showPhotoPreview ? 'btn-primary' : ''}`}
             onClick={() => setShowPhotoPreview((v) => !v)}
           >
-            {showPhotoPreview ? 'Previewing Shot Inside Box' : 'Show Shot Preview'}
+            {showPhotoPreview ? 'Previewing Shot' : 'Show Shot Preview'}
           </button>
           <button
             type="button"
@@ -676,7 +786,7 @@ function SlotBoxEditorModal({
             Right Page
           </button>
           <button type="button" className="btn btn-sm btn-ghost" onClick={onReplacePage}>
-            Change Background…
+            Change File…
           </button>
           <span className="spacer" />
           <span className="muted small">
@@ -697,10 +807,12 @@ function SlotBoxEditorModal({
             <CompositePageFrame
               bgAsset={bgAsset}
               box={showPhotoPreview ? box : null}
+              layerMode={layerMode}
               shotUrl={showPhotoPreview ? previewUrl : undefined}
               shotAsset={showPhotoPreview ? previewAsset : undefined}
               crop={previewCrop}
               highResBg
+              showCheckerboard
               className="slot-box-stage-comp"
             />
             <div
@@ -713,7 +825,9 @@ function SlotBoxEditorModal({
               }}
               onPointerDown={onBoxDown}
             >
-              <span className="slot-box-tag">Photo Opening</span>
+              <span className="slot-box-tag">
+                {layerMode === 'overlay' ? 'Photo Behind PNG' : 'Photo Opening'}
+              </span>
               {(['nw', 'ne', 'sw', 'se'] as HandleCorner[]).map((c) => (
                 <div
                   key={c}
@@ -729,8 +843,8 @@ function SlotBoxEditorModal({
           <button type="button" className="btn btn-ghost" onClick={onClose}>
             Cancel
           </button>
-          <button type="button" className="btn btn-primary" onClick={() => onSave(box)}>
-            Save Photo Box
+          <button type="button" className="btn btn-primary" onClick={() => onSave(box, layerMode)}>
+            Save Page Layout
           </button>
         </div>
       </div>

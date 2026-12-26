@@ -34,6 +34,7 @@ import {
   type Side,
   type SlotBox,
   type SlotTemplate,
+  type SlotTemplateLayerMode,
   type TrackerDocument,
 } from './schema';
 
@@ -205,7 +206,7 @@ interface TrackerStore extends UiState {
   setSlotTemplate: (
     side: Side,
     position: string,
-    patch: { image?: AssetMeta; box?: SlotBox | null; clear?: boolean },
+    patch: { image?: AssetMeta; box?: SlotBox | null; layerMode?: SlotTemplateLayerMode; clear?: boolean },
     options?: { typing?: boolean },
   ) => void;
 
@@ -1265,13 +1266,14 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
           : s.doc.assets;
 
         const nextTemplate: SlotTemplate = patch.clear
-          ? { imageHash: '', box: null, t: stamp }
+          ? { imageHash: '', box: null, layerMode: 'background', t: stamp }
           : {
               imageHash: patch.image ? patch.image.hash : current?.imageHash ?? '',
               box:
                 patch.box !== undefined
                   ? normalizeSlotBox(patch.box)
                   : current?.box ?? null,
+              layerMode: patch.layerMode ?? current?.layerMode ?? 'background',
               t: stamp,
             };
 

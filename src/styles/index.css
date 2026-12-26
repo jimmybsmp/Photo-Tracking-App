@@ -7631,6 +7631,7 @@ textarea.field {
   position: absolute;
   bottom: 5px;
   left: 5px;
+  z-index: 4;
   padding: 1px 6px;
   border-radius: 3px;
   background: rgba(9, 11, 13, 0.84);
@@ -7642,6 +7643,38 @@ textarea.field {
   letter-spacing: 0.05em;
   text-transform: uppercase;
   pointer-events: none;
+}
+
+.slot-page-layer-pill {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  border-radius: 3px;
+  background: rgba(9, 11, 13, 0.84);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  color: var(--chrome-200);
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+
+.slot-page-layer-pill:hover {
+  border-color: #38bdf8;
+  color: #fff;
+}
+
+.slot-page-layer-pill.is-overlay {
+  background: rgba(124, 58, 237, 0.88);
+  border-color: rgba(216, 180, 254, 0.65);
+  color: #fff;
 }
 
 .slot-page-controls {
@@ -7691,7 +7724,7 @@ textarea.field {
   background: rgba(239, 68, 68, 0.14);
 }
 
-/* CompositePageFrame — page background + replaceable photo box */
+/* CompositePageFrame — background layer (photo on top) OR alpha PNG overlay (PNG on top of photo) */
 
 .comp-page-frame {
   position: relative;
@@ -7701,7 +7734,31 @@ textarea.field {
   user-select: none;
 }
 
+.comp-page-checkerboard {
+  background-color: #161a20;
+  background-image:
+    linear-gradient(45deg, #222832 25%, transparent 25%),
+    linear-gradient(-45deg, #222832 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #222832 75%),
+    linear-gradient(-45deg, transparent 75%, #222832 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+
 .comp-page-bg {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  object-fit: contain !important;
+  display: block;
+  pointer-events: none;
+}
+
+.comp-page-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
   width: 100%;
   height: 100%;
   object-fit: contain !important;
@@ -7715,6 +7772,14 @@ textarea.field {
   background: #0a0c10;
 }
 
+.comp-page-box-over {
+  z-index: 2;
+}
+
+.comp-page-box-under {
+  z-index: 1;
+}
+
 .comp-page-box-outlined {
   outline: 1.5px dashed rgba(56, 189, 248, 0.9);
   outline-offset: -1px;
@@ -7724,12 +7789,27 @@ textarea.field {
   cursor: grab;
   outline: 2px solid #38bdf8;
   outline-offset: -1px;
-  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.35);
   touch-action: none;
+}
+
+.comp-page-box-over.comp-page-box-editing {
+  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.35);
 }
 
 .comp-page-box-editing:active {
   cursor: grabbing;
+}
+
+/* Keep Layout card badges, overlays, and box editor handles above PNG alpha overlays */
+.lc-role-badge,
+.lc-outline-badge,
+.lc-actions,
+.lc-drop-hint {
+  z-index: 4;
+}
+
+.slot-box-overlay {
+  z-index: 5;
 }
 
 .comp-page-shot {

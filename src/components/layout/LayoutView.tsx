@@ -39,6 +39,7 @@ import {
   type PipelineStage,
   type PropertyDef,
   type ShotType,
+  type SlotTemplateLayerMode,
 } from '@/state/schema';
 import { stampTime } from '@/lib/format';
 import { useIdentity, useProperties, useRetouchers } from '@/components/ui/hooks';
@@ -531,6 +532,7 @@ export function LayoutView() {
                             useComposite={useCompositeCards}
                             slotBgAsset={slotBgAsset}
                             slotBox={slotTpl?.box ?? null}
+                            slotLayerMode={slotTpl?.layerMode ?? 'background'}
                             onHoverChange={(hovering) =>
                               setHoveredSlotRow((prev) => ({ ...prev, [slotKey]: hovering ? id : null }))
                             }
@@ -580,6 +582,7 @@ export function LayoutView() {
                             useComposite={useCompositeCards}
                             slotBgAsset={slotBgAsset}
                             slotBox={slotTpl?.box ?? null}
+                            slotLayerMode={slotTpl?.layerMode ?? 'background'}
                             onHoverChange={(hovering) =>
                               setHoveredSlotRow((prev) => ({ ...prev, [slotKey]: hovering ? id : null }))
                             }
@@ -614,6 +617,7 @@ function LayoutCardImpl({
   useComposite,
   slotBgAsset,
   slotBox,
+  slotLayerMode,
   onHoverChange,
 }: {
   rowId: string;
@@ -629,6 +633,7 @@ function LayoutCardImpl({
   useComposite: boolean;
   slotBgAsset?: ReturnType<typeof useTrackerStore.getState>['doc']['assets'][string];
   slotBox: { x: number; y: number; w: number; h: number } | null;
+  slotLayerMode: SlotTemplateLayerMode;
   onHoverChange: (hovering: boolean) => void;
 }) {
   const row = useTrackerStore((s) => s.doc.rows[rowId]);
@@ -968,6 +973,7 @@ function LayoutCardImpl({
           <CompositePageFrame
             bgAsset={slotBgAsset}
             box={slotBox}
+            layerMode={slotLayerMode}
             shotUrl={url}
             shotAsset={asset}
             crop={saved}

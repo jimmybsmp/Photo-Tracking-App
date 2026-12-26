@@ -563,6 +563,7 @@ export function ShotReviewModal() {
                 <CompositePageFrame
                   bgAsset={bgAsset}
                   box={slotTemplate.box}
+                  layerMode={slotTemplate.layerMode}
                   shotUrl={displayUrl}
                   shotAsset={localAsset}
                   crop={track.crop}

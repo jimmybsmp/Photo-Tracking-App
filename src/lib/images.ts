@@ -158,7 +158,10 @@ export async function importImageFile(
 
   const image = await loadImageBlob(file);
   try {
-    const keepAlpha = file.type === 'image/png' || file.type === 'image/webp';
+    const keepAlpha =
+      file.type === 'image/png' ||
+      file.type === 'image/webp' ||
+      /\.(png|webp)$/i.test(file.name);
     const { reviewUrl, thumbUrl } = generateSizes(image, keepAlpha);
 
     return {
@@ -172,6 +175,45 @@ export async function importImageFile(
     };
   } finally {
     releaseImage(image);
+  }
+}
+
+/**
+ * Inspect whether a PNG/WebP file actually contains transparent (alpha < 250) pixels.
+ * Samples on a tiny 96×96 canvas (<1ms) so transparent layout overlays auto-select
+ * "PNG Overlay on Top" while opaque page backgrounds default to "Photo on Top".
+ */
+export async function detectImageAlpha(file: File): Promise<boolean> {
+  const mayHaveAlpha =
+    file.type === 'image/png' ||
+    file.type === 'image/webp' ||
+    /\.(png|webp)$/i.test(file.name);
+  if (!mayHaveAlpha) return false;
+  if (typeof document === 'undefined') return false;
+  let image: HTMLImageElement | null = null;
+  const canvas = document.createElement('canvas');
+  try {
+    image = await loadImageBlob(file);
+    const maxEdge = 96;
+    const scale = Math.min(1, maxEdge / Math.max(1, image.naturalWidth, image.naturalHeight));
+    const w = Math.max(1, Math.round(image.naturalWidth * scale));
+    const h = Math.max(1, Math.round(image.naturalHeight * scale));
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return false;
+    ctx.clearRect(0, 0, w, h);
+    ctx.drawImage(image, 0, 0, w, h);
+    const data = ctx.getImageData(0, 0, w, h).data;
+    for (let i = 3; i < data.length; i += 4) {
+      if (data[i] < 250) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (image) releaseImage(image);
+    releaseCanvas(canvas);
   }
 }
 
@@ -196,7 +238,10 @@ export async function importImageBytes(
   const blob = new Blob([buffer], { type: mime });
   const image = await loadImageBlob(blob);
   try {
-    const keepAlpha = mime === 'image/png' || mime === 'image/webp';
+    const keepAlpha =
+      mime === 'image/png' ||
+      mime === 'image/webp' ||
+      /\.(png|webp)$/i.test(fileName);
     const { reviewUrl, thumbUrl } = generateSizes(image, keepAlpha);
     return {
       hash,

@@ -918,11 +918,20 @@ export interface SlotBox {
   h: number;
 }
 
+/**
+ * Layer order for a slot's page layout template:
+ * - 'background': template image sits behind the shot (photo placed on top in the box).
+ * - 'overlay': transparent PNG template sits on top of the shot (alpha cutout / text over photo).
+ */
+export type SlotTemplateLayerMode = 'background' | 'overlay';
+
 export interface SlotTemplate {
-  /** Asset hash in `doc.assets` for the page/spread background ('' = cleared). */
+  /** Asset hash in `doc.assets` for the page/spread background or PNG overlay ('' = cleared). */
   imageHash: string;
-  /** Replaceable photo box inside the page background (0..100%). Null = not set yet. */
+  /** Replaceable photo box inside the page frame (0..100%). Null = not set yet. */
   box: SlotBox | null;
+  /** Whether the photo sits on top ('background') or the PNG alpha channel sits on top ('overlay'). */
+  layerMode: SlotTemplateLayerMode;
   /** Last edit stamp so slot templates merge across sites by newest edit. */
   t: FieldStamp | null;
 }
@@ -961,9 +970,10 @@ export function normalizeSlotTemplates(raw: unknown): Record<string, SlotTemplat
     const r = val as Partial<SlotTemplate>;
     const imageHash = typeof r.imageHash === 'string' ? r.imageHash.trim() : '';
     const box = normalizeSlotBox(r.box);
+    const layerMode: SlotTemplateLayerMode = r.layerMode === 'overlay' ? 'overlay' : 'background';
     const t = r.t && typeof r.t === 'object' && typeof r.t.t === 'number' ? (r.t as FieldStamp) : null;
     if (!imageHash && !t) continue;
-    out[key] = { imageHash, box, t };
+    out[key] = { imageHash, box, layerMode, t };
   }
   return out;
 }
@@ -982,9 +992,12 @@ export function mergeSlotTemplates(
     const ours = base[key];
     const wins = !ours || (theirs.t !== null && isNewerStamp(theirs.t, ours.t));
     if (!wins) continue;
+    const theirMode: SlotTemplateLayerMode = theirs.layerMode === 'overlay' ? 'overlay' : 'background';
+    const ourMode: SlotTemplateLayerMode = ours?.layerMode === 'overlay' ? 'overlay' : 'background';
     if (
       ours &&
       ours.imageHash === theirs.imageHash &&
+      ourMode === theirMode &&
       JSON.stringify(ours.box) === JSON.stringify(theirs.box) &&
       ours.t?.t === theirs.t?.t &&
       ours.t?.d === theirs.t?.d
@@ -992,7 +1005,7 @@ export function mergeSlotTemplates(
       continue;
     }
     out = out ?? { ...base };
-    out[key] = theirs;
+    out[key] = { ...theirs, layerMode: theirMode };
     changed++;
   }
   return { slotTemplates: out ?? base, changed };
