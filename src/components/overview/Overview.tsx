@@ -16,20 +16,18 @@ import { useUiStore } from '@/state/ui';
 import { useSyncStore } from '@/lib/elvis/autoSync';
 import { pct, timeAgo } from '@/lib/format';
 import { StageTrack } from '@/components/ui/StageTrack';
-import { useNow, useProperties } from '@/components/ui/hooks';
+import { useIdentity, useNow, useProperties } from '@/components/ui/hooks';
 import { useSortedNotifications } from '@/components/shell/ExecutiveNotifications';
 
 /**
  * The executive view: where the whole shoot stands, per property, and what
  * needs someone's attention right now. Every number is a way in — clicking
- * a stage, a shot, or a concern opens exactly those shots.
+ * a stage, a shot, or a concern opens that property in Layout (or Sheet for Admins).
  */
 export function Overview({
-  onImport,
   onImportOpticPlan,
   onOpenElvis,
 }: {
-  onImport: () => void;
   onImportOpticPlan?: () => void;
   onOpenElvis?: () => void;
 }) {
@@ -38,6 +36,7 @@ export function Overview({
   const setView = useTrackerStore((s) => s.setView);
   const openRow = useTrackerStore((s) => s.openRow);
   const properties = useProperties();
+  const identity = useIdentity();
   const openProperties = useUiStore((s) => s.openProperties);
 
   const stats = useMemo(() => computeStats(doc), [doc]);
@@ -49,9 +48,34 @@ export function Overview({
   const acknowledgeNotification = useTrackerStore((s) => s.acknowledgeNotification);
   const setNotificationDrawerOpen = useUiStore((s) => s.setNotificationDrawerOpen);
 
+  const isAdmin = identity?.role === 'admin';
+
+  const jumpToShot = (rowId: string, preferredSide?: string | null) => {
+    const row = doc.rows[rowId];
+    const side =
+      preferredSide ??
+      (row ? activeSides(row, properties)[0] : undefined) ??
+      properties[0]?.id ??
+      null;
+    if (side) {
+      useUiStore.getState().setActivePropertyId(side);
+      useUiStore.getState().setFocusedShot({ rowId, side });
+    }
+    openRow(rowId);
+  };
+
   const showShots = (patch: Partial<typeof defaultFilters>) => {
     setFilters({ ...defaultFilters, ...patch });
-    setView('shots');
+    if (patch.property && properties.some((p) => p.id === patch.property)) {
+      useUiStore.getState().setActivePropertyId(patch.property);
+      setView('layout');
+      return;
+    }
+    if (isAdmin && (patch.property === 'shared' || patch.property === 'none' || patch.waitingOn || patch.attention)) {
+      setView('sheet');
+      return;
+    }
+    setView('layout');
   };
 
   if (stats.total === 0) {
@@ -59,15 +83,12 @@ export function Overview({
       <div className="overview overview-empty">
         <h1>No shots yet</h1>
         <p className="muted">
-          Drop photos onto the window, import a Press Release &amp; Magazine layout from OpticPlan, or connect to
-          WoodWing Elvis.
+          Drop photos onto the window, click <strong>+ New Shot</strong> / <strong>Photos</strong> in the top bar,
+          import a Press Release &amp; Magazine layout from OpticPlan, or connect to WoodWing Elvis.
         </p>
         <div className="row-gap">
-          <button className="btn btn-primary" onClick={onImport}>
-            Add photos…
-          </button>
           {onImportOpticPlan && (
-            <button className="btn" onClick={onImportOpticPlan}>
+            <button className="btn btn-primary" onClick={onImportOpticPlan}>
               Import OpticPlan layout…
             </button>
           )}
@@ -76,8 +97,8 @@ export function Overview({
               Pull from Elvis…
             </button>
           )}
-          <button className="btn btn-ghost" onClick={() => setView('shots')}>
-            Go to Shots
+          <button className="btn btn-ghost" onClick={() => setView('layout')}>
+            Go to Layout
           </button>
         </div>
       </div>
@@ -109,7 +130,7 @@ export function Overview({
               const row = doc.rows[n.rowId];
               const prop = properties.find((p) => p.id === n.side);
               return (
-                <div key={n.id} className="overview-exec-alert-item" onClick={() => openRow(n.rowId)}>
+                <div key={n.id} className="overview-exec-alert-item" onClick={() => jumpToShot(n.rowId, n.side)}>
                   <Thumb doc={doc} hash={row?.imageHash ?? null} />
                   <div className="overview-exec-alert-body">
                     <div className="overview-exec-alert-top">
@@ -178,7 +199,7 @@ export function Overview({
           ) : (
             <ul className="attention-list">
               {attention.slice(0, 40).map((item, i) => (
-                <AttentionRow key={`${item.rowId}-${item.kind}-${i}`} item={item} doc={doc} onOpen={() => openRow(item.rowId)} />
+                <AttentionRow key={`${item.rowId}-${item.kind}-${i}`} item={item} doc={doc} onOpen={() => jumpToShot(item.rowId, item.side)} />
               ))}
             </ul>
           )}
@@ -196,7 +217,7 @@ export function Overview({
                 {shared.slice(0, 40).map((id) => {
                   const row = doc.rows[id];
                   return (
-                    <tr key={id} onClick={() => openRow(id)}>
+                    <tr key={id} onClick={() => jumpToShot(id)}>
                       <td className="shared-thumb">
                         <Thumb doc={doc} hash={row.imageHash} />
                       </td>
@@ -246,7 +267,7 @@ export function Overview({
 
         <section className="panel">
           <h2>Recent activity</h2>
-          <ActivityList activity={activity} onOpen={openRow} />
+          <ActivityList activity={activity} onOpen={jumpToShot} />
         </section>
       </div>
     </div>

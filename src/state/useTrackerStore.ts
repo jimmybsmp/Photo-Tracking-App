@@ -11,7 +11,9 @@ import {
   emptyDocument,
   makeRow,
   mergeStaffRoster,
+  normalizeSlotBox,
   pruneUnusedAssets,
+  slotTemplateKey,
   stagePath,
   touchRowField,
   trackOf,
@@ -30,6 +32,8 @@ import {
   type ShotComment,
   type ShotRow,
   type Side,
+  type SlotBox,
+  type SlotTemplate,
   type TrackerDocument,
 } from './schema';
 
@@ -64,6 +68,9 @@ export interface AddRowOptions {
   propIds?: Side[];
   selectType?: 'main' | 'alt';
   position?: string;
+  shotNum?: string;
+  /** Per-file explicit shot numbers (parallel to assets array in addRowsFromAssets). */
+  shotNums?: string[];
   notes?: string;
   shotType?: ShotRow['shotType'];
   afterRowId?: string | null;
@@ -194,6 +201,14 @@ interface TrackerStore extends UiState {
   /** Hide a property, or bring it back. Nothing in it is deleted. */
   setPropertyArchived: (id: Side, archived: boolean) => void;
 
+  /** Attach, adjust the replaceable photo box on, or clear a slot's page/spread layout mockup. */
+  setSlotTemplate: (
+    side: Side,
+    position: string,
+    patch: { image?: AssetMeta; box?: SlotBox | null; clear?: boolean },
+    options?: { typing?: boolean },
+  ) => void;
+
   /** Add or remove custom team rules in the Pre-QC Retoucher Watchlist. */
   addWatchlistRule: (rule: string) => void;
   removeWatchlistRule: (rule: string) => void;
@@ -206,7 +221,7 @@ interface TrackerStore extends UiState {
   select: (rowIds: string[]) => void;
   toggleSelect: (rowId: string) => void;
   clearSelection: () => void;
-  /** Open a row in the inspector, switching to the shots view if needed. */
+  /** Focus/open a row — switching from Overview/Analytics to Layout when needed. */
   openRow: (rowId: string | null) => void;
 }
 
@@ -385,7 +400,7 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
   return {
     doc: emptyDocument(),
     revision: 0,
-    view: 'overview',
+    view: 'layout',
     filters: { ...defaultFilters },
     selectedRowIds: [],
     pinnedRowIds: [],
@@ -442,6 +457,9 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
     addRow: (options) => {
       let row = makeRow();
       const stamp = stampNow();
+      if (options?.shotNum?.trim()) {
+        row = touchRowField(row, 'shotNum', options.shotNum.trim(), stamp);
+      }
       if (options?.notes) {
         row = touchRowField(row, 'notes', options.notes, stamp);
       }
@@ -553,22 +571,29 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
           if (h) hashToRowId.set(h, id);
         }
 
-        for (const asset of assets) {
+        for (let idx = 0; idx < assets.length; idx++) {
+          const asset = assets[idx];
+          const explicitShotNum = (options?.shotNums?.[idx] ?? (assets.length === 1 ? options?.shotNum : undefined))?.trim();
           if (!newAssets[asset.hash]) newAssets[asset.hash] = asset;
           const existingId = hashToRowId.get(asset.hash);
           if (existingId) {
-            // If the user explicitly chose properties/position in the Import Prompt for a photo already in the project,
-            // ensure those properties are turned on for that existing shot so it appears in the chosen property!
-            if (options?.propIds?.length && rows[existingId]) {
+            // If the user explicitly chose properties/position/shotNum in the Import Prompt for a photo already in the project,
+            // ensure those properties & values apply so it appears in the chosen property & slot!
+            if (rows[existingId] && (options?.propIds?.length || explicitShotNum)) {
               let updated = rows[existingId];
-              for (const side of options.propIds) {
-                if (!side) continue;
-                updated = touchRowField(updated, trackPath(side, 'on'), true, stamp);
-                if (options.selectType) {
-                  updated = touchRowField(updated, trackPath(side, 'selectType'), options.selectType, stamp);
-                }
-                if (options.position) {
-                  updated = touchRowField(updated, trackPath(side, 'position'), options.position, stamp);
+              if (explicitShotNum) {
+                updated = touchRowField(updated, 'shotNum', explicitShotNum, stamp);
+              }
+              if (options?.propIds?.length) {
+                for (const side of options.propIds) {
+                  if (!side) continue;
+                  updated = touchRowField(updated, trackPath(side, 'on'), true, stamp);
+                  if (options.selectType) {
+                    updated = touchRowField(updated, trackPath(side, 'selectType'), options.selectType, stamp);
+                  }
+                  if (options.position) {
+                    updated = touchRowField(updated, trackPath(side, 'position'), options.position, stamp);
+                  }
                 }
               }
               if (updated !== rows[existingId]) {
@@ -581,8 +606,8 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
           hashToRowId.set(asset.hash, 'pending');
 
           let row = touchRowField(makeRow(), 'imageHash', asset.hash, stamp);
-          const guess = extractShotNumber(asset.fileName);
-          if (guess) row = touchRowField(row, 'shotNum', guess, stamp);
+          const shotLabel = explicitShotNum || extractShotNumber(asset.fileName);
+          if (shotLabel) row = touchRowField(row, 'shotNum', shotLabel, stamp);
           if (options?.notes) {
             row = touchRowField(row, 'notes', options.notes, stamp);
           }
@@ -1228,6 +1253,40 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         };
       }),
 
+    setSlotTemplate: (side, position, patch, options) =>
+      set((s) => {
+        const trimmedPos = position.trim();
+        if (!side || !trimmedPos) return s;
+        const key = slotTemplateKey(side, trimmedPos);
+        const current = s.doc.slotTemplates?.[key];
+        const stamp = stampNow();
+        const assets = patch.image && !s.doc.assets[patch.image.hash]
+          ? { ...s.doc.assets, [patch.image.hash]: patch.image }
+          : s.doc.assets;
+
+        const nextTemplate: SlotTemplate = patch.clear
+          ? { imageHash: '', box: null, t: stamp }
+          : {
+              imageHash: patch.image ? patch.image.hash : current?.imageHash ?? '',
+              box:
+                patch.box !== undefined
+                  ? normalizeSlotBox(patch.box)
+                  : current?.box ?? null,
+              t: stamp,
+            };
+
+        const nextDoc = pruneUnusedAssets({
+          ...s.doc,
+          assets,
+          slotTemplates: { ...(s.doc.slotTemplates ?? {}), [key]: nextTemplate },
+        });
+        return {
+          doc: nextDoc,
+          revision: s.revision + 1,
+          lastEdit: options?.typing ? { key: `slotTemplate:${key}:box`, at: Date.now() } : uniqueEdit(),
+        };
+      }),
+
     addWatchlistRule: (rule) =>
       set((s) => {
         const trimmed = rule.trim();
@@ -1263,7 +1322,7 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
     openRow: (rowId) =>
       set((s) => ({
         activeRowId: rowId,
-        view: rowId && (s.view === 'overview' || s.view === 'analytics') ? 'shots' : s.view,
+        view: rowId && (s.view === 'overview' || s.view === 'analytics') ? 'layout' : s.view,
       })),
   };
 });

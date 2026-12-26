@@ -6,7 +6,7 @@
  *
  * Run with `npm run test:logic` (bundled by scripts/test-logic.mjs).
  */
-import { SCHEMA_VERSION, defaultProperties, emptyDocument, migrate, trackOf, withLegacyFields, type AssetMeta, type ShotRow, type TrackerDocument } from '@/state/schema';
+import { SCHEMA_VERSION, defaultProperties, emptyDocument, migrate, pruneUnusedAssets, slotTemplateKey, trackOf, withLegacyFields, type AssetMeta, type ShotRow, type TrackerDocument } from '@/state/schema';
 import { propertyList } from '@/state/properties';
 import {
   activeSides,
@@ -30,7 +30,7 @@ import {
 import { createHash } from 'node:crypto';
 import { useTrackerStore } from '@/state/useTrackerStore';
 import { startHistory, undo } from '@/state/history';
-import { setIdentity } from '@/lib/identity';
+import { getIdentity, setIdentity } from '@/lib/identity';
 import { buildDelta, mergeDelta } from '@/lib/delta';
 import { normalizeElvisConfig, type ElvisConfig } from '@/lib/elvis/types';
 import { highResPreviewCandidates } from '@/lib/elvis/link';
@@ -40,7 +40,8 @@ import {
   parseOpticPlanPayload,
 } from '@/lib/opticplanImport';
 import { io, linkShot, lookupAsset, shareProject, syncNow, unlinkShot, useSyncStore } from '@/lib/elvis/autoSync';
-import { sharedPayload } from '@/lib/elvis/sharedFile';
+import { mergePhotos, mergeShared, photosPayload, sharedPayload } from '@/lib/elvis/sharedFile';
+import { shotOutlineStatus } from '@/components/layout/SlotPagePreview';
 import { packDelta, unpackDelta } from '@/lib/projectFiles';
 import {
   analyzeDocument,
@@ -1181,6 +1182,111 @@ async function main() {
       'Status export maps PhotoTrack progress back to OpticPlan PRESS:1 and MAG:4A keys',
       statusExport.statuses['PRESS:1'] === 'retouched' && statusExport.statuses['PR:1'] === 'retouched' && statusExport.statuses['MAG:4A'] === 'planned',
       statusExport.statuses,
+    );
+  }
+
+  // Layout-first redesign: default view, Admin role, explicit Shot # import, status outlines, and Slot Page Templates
+  {
+    setIdentity({ name: 'Jimmy Admin', role: 'admin' });
+    check('Admin identity role persists cleanly', getIdentity()?.role === 'admin');
+
+    const store = useTrackerStore.getState();
+    store.newProject();
+    store.setView('overview');
+    const a1 = fakeAsset('DSC_9001.jpg', new Uint8Array([11, 22, 33]));
+    const a2 = fakeAsset('02C1042_stage.png', new Uint8Array([44, 55, 66]));
+    const created = store.addRowsFromAssets([a1, a2], {
+      propIds: ['mag'],
+      position: '3',
+      selectType: 'main',
+      shotNums: ['02C777', ''],
+    });
+    check(
+      'addRowsFromAssets honors explicit per-file shotNums and extracts embedded shot code from suffixed filenames',
+      created.length === 2 &&
+        useTrackerStore.getState().doc.rows[created[0]].shotNum === '02C777' &&
+        useTrackerStore.getState().doc.rows[created[1]].shotNum === '02C1042',
+      created.map((id) => useTrackerStore.getState().doc.rows[id]?.shotNum),
+    );
+
+    // Opening a row from Overview routes to Layout (Shots tab is removed)
+    store.openRow(created[0]);
+    check('openRow from overview switches to layout view', useTrackerStore.getState().view === 'layout');
+
+    // Status outline states: none -> qc-ok -> final-ok -> reject -> reqc
+    const rId = created[0];
+    check('Unchecked shot has outline none', shotOutlineStatus(useTrackerStore.getState().doc.rows[rId], 'mag').id === 'none');
+    store.setQcDecision(rId, 'mag', 'ok');
+    check(
+      'QC OK shot has cyan qc-ok outline',
+      shotOutlineStatus(useTrackerStore.getState().doc.rows[rId], 'mag').id === 'qc-ok' &&
+        shotOutlineStatus(useTrackerStore.getState().doc.rows[rId], 'mag').color === '#38bdf8',
+    );
+    store.setStage(rId, 'mag', 'approved', true);
+    check(
+      'Final OK (Approved) shot has green final-ok outline',
+      shotOutlineStatus(useTrackerStore.getState().doc.rows[rId], 'mag').id === 'final-ok' &&
+        shotOutlineStatus(useTrackerStore.getState().doc.rows[rId], 'mag').color === '#22c55e',
+    );
+    store.setQcDecision(rId, 'mag', 'reject');
+    check(
+      'QC Reject shot overrides with red reject outline',
+      shotOutlineStatus(useTrackerStore.getState().doc.rows[rId], 'mag').id === 'reject' &&
+        shotOutlineStatus(useTrackerStore.getState().doc.rows[rId], 'mag').color === '#ef4444',
+    );
+    store.setQcReadyForRecheck(rId, 'mag', true);
+    check(
+      'Ready for Re-QC shot shows amber reqc outline',
+      shotOutlineStatus(useTrackerStore.getState().doc.rows[rId], 'mag').id === 'reqc' &&
+        shotOutlineStatus(useTrackerStore.getState().doc.rows[rId], 'mag').color === '#f59e0b',
+    );
+
+    // Slot Page Preview template + replaceable photo box: pruneUnusedAssets, delta sync, and Elvis sharedFile sync
+    const pageAsset = fakeAsset('Spread_03_mockup.jpg', new Uint8Array([77, 88, 99]));
+    const beforeDoc = useTrackerStore.getState().doc;
+    store.setSlotTemplate('mag', '3', { image: pageAsset, box: { x: 10, y: 12, w: 45, h: 76 } });
+    const afterDoc = useTrackerStore.getState().doc;
+    const tKey = slotTemplateKey('mag', '3');
+    const tpl = afterDoc.slotTemplates[tKey];
+    check(
+      'setSlotTemplate stores page mockup asset + replaceable box and pruneUnusedAssets keeps its image',
+      Boolean(tpl && tpl.imageHash === pageAsset.hash && tpl.box?.w === 45 && pruneUnusedAssets(afterDoc).assets[pageAsset.hash]),
+      tpl,
+    );
+
+    // Delta round-trip carries slot template + asset
+    const delta = buildDelta(afterDoc, beforeDoc);
+    const mergedDelta = mergeDelta(beforeDoc, delta);
+    check(
+      'buildDelta + mergeDelta syncs slotTemplates and page background asset across sites',
+      mergedDelta.summary.slotTemplatesChanged === 1 &&
+        mergedDelta.doc.slotTemplates[tKey]?.imageHash === pageAsset.hash &&
+        mergedDelta.doc.slotTemplates[tKey]?.box?.h === 76 &&
+        Boolean(mergedDelta.doc.assets[pageAsset.hash]),
+      mergedDelta.summary,
+    );
+
+    // Elvis sharedFile round-trip carries slotTemplates & retains reviewUrl for crisp page mockups
+    const sp = sharedPayload(afterDoc);
+    const pp = photosPayload(afterDoc);
+    const remoteBase = emptyDocument();
+    const afterShared = mergeShared(remoteBase, [sp]).doc;
+    const afterPhotos = mergePhotos(afterShared, [pp]).doc;
+    check(
+      'Elvis sharedFile sync delivers slotTemplates and keeps high-res reviewUrl on page layout mockups',
+      afterPhotos.slotTemplates[tKey]?.imageHash === pageAsset.hash &&
+        afterPhotos.slotTemplates[tKey]?.box?.x === 10 &&
+        Boolean(afterPhotos.assets[pageAsset.hash]?.reviewUrl),
+      { tpl: afterPhotos.slotTemplates[tKey], asset: afterPhotos.assets[pageAsset.hash] },
+    );
+
+    // Clearing a slot template prunes the orphaned page mockup asset cleanly
+    store.setSlotTemplate('mag', '3', { clear: true });
+    const clearedDoc = useTrackerStore.getState().doc;
+    check(
+      'clearing a slot template prunes its unused background image asset',
+      clearedDoc.slotTemplates[tKey]?.imageHash === '' && !clearedDoc.assets[pageAsset.hash],
+      clearedDoc.slotTemplates[tKey],
     );
   }
 

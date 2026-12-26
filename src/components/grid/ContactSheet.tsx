@@ -166,16 +166,6 @@ export function ContactSheet() {
           onChange={(e) => setGridZoom(Number(e.target.value))}
           title="Tile size"
         />
-        {rowIds.length > 0 && (
-          <button
-            type="button"
-            className="btn"
-            onClick={() => useUiStore.getState().openCompare()}
-            title="Open Side-by-Side Cull & Compare (Space)"
-          >
-            Cull &amp; Compare
-          </button>
-        )}
         <button className="btn" onClick={handleAddNewShot} title="Add a new shot entry to the active property (N)">
           + New shot
         </button>

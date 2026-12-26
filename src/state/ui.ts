@@ -1,16 +1,10 @@
 import { create } from 'zustand';
 
 /**
- * App-wide dialogs that more than one place opens — the property manager is
- * reached from the shot panel, the overview and the File menu.
+ * App-wide dialogs & view coordination shared across Layout, Sheet, Overview,
+ * TopBar, and modals.
  */
-export interface CompareOptions {
-  propId?: string;
-  position?: string;
-  rowIds?: string[];
-}
-
-export interface QcMarkupTarget {
+export interface ShotTarget {
   rowId: string;
   side: string;
 }
@@ -24,22 +18,25 @@ export interface NotifyExecTarget {
 export interface PendingPhotoImport {
   files: File[];
   defaultPropIds: string[];
-  defaultSelectType: 'main' | 'alt';
   defaultPosition: string;
 }
 
 interface UiStore {
-  /** Currently focused property id across Layout, Sheet, or Shots views. */
+  /** Currently focused property id across Layout and Sheet views. */
   activePropertyId: string | null;
   setActivePropertyId: (id: string | null) => void;
   propertiesOpen: boolean;
   openProperties: () => void;
   closeProperties: () => void;
-  compareOpen: boolean;
-  compareOptions: CompareOptions | null;
-  openCompare: (options?: CompareOptions) => void;
-  closeCompare: () => void;
-  qcMarkupTarget: QcMarkupTarget | null;
+  /** Full-screen shot review & inline-edit studio (opened with Spacebar or expand icon). */
+  fullScreenTarget: ShotTarget | null;
+  openFullScreen: (rowId: string, side: string) => void;
+  closeFullScreen: () => void;
+  /** Currently selected or hovered shot card in Layout, so Spacebar knows which shot to open. */
+  focusedShot: ShotTarget | null;
+  setFocusedShot: (target: ShotTarget | null) => void;
+  /** Open the QC Light-Booth Markup & Retoucher Checklist modal. */
+  qcMarkupTarget: ShotTarget | null;
   openQcMarkup: (rowId: string, side: string) => void;
   closeQcMarkup: () => void;
   notifyExecTarget: NotifyExecTarget | null;
@@ -47,14 +44,14 @@ interface UiStore {
   closeNotifyExec: () => void;
   notificationDrawerOpen: boolean;
   setNotificationDrawerOpen: (open: boolean) => void;
-  /** Queued image files waiting on the Property Assignment Prompt modal. */
+  /** Queued image files waiting on the streamlined Slide # & Shot # import prompt. */
   pendingPhotoImport: PendingPhotoImport | null;
   openPhotoImportPrompt: (
     fileList: FileList | File[],
-    context?: { propIds?: string[]; selectType?: 'main' | 'alt'; position?: string },
+    context?: { propIds?: string[]; position?: string },
   ) => void;
   closePhotoImportPrompt: () => void;
-  /** Row ID of a newly duplicated Alt waiting for the replacement photo file picker. */
+  /** Row ID of a newly added Alt (or empty shot) waiting for the replacement photo file picker. */
   pendingAltPhotoRowId: string | null;
   requestAltPhotoPicker: (rowId: string | null) => void;
 }
@@ -65,10 +62,11 @@ export const useUiStore = create<UiStore>((set, get) => ({
   propertiesOpen: false,
   openProperties: () => set({ propertiesOpen: true }),
   closeProperties: () => set({ propertiesOpen: false }),
-  compareOpen: false,
-  compareOptions: null,
-  openCompare: (options) => set({ compareOpen: true, compareOptions: options ?? null }),
-  closeCompare: () => set({ compareOpen: false, compareOptions: null }),
+  fullScreenTarget: null,
+  openFullScreen: (rowId, side) => set({ fullScreenTarget: { rowId, side } }),
+  closeFullScreen: () => set({ fullScreenTarget: null }),
+  focusedShot: null,
+  setFocusedShot: (target) => set({ focusedShot: target }),
   qcMarkupTarget: null,
   openQcMarkup: (rowId, side) => set({ qcMarkupTarget: { rowId, side } }),
   closeQcMarkup: () => set({ qcMarkupTarget: null }),
@@ -80,7 +78,9 @@ export const useUiStore = create<UiStore>((set, get) => ({
   setNotificationDrawerOpen: (open) => set({ notificationDrawerOpen: open }),
   pendingPhotoImport: null,
   openPhotoImportPrompt: (fileList, context) => {
-    const files = Array.from(fileList).filter((f) => f.type.startsWith('image/') || /\.(jpe?g|png|webp|gif|bmp|avif)$/i.test(f.name));
+    const files = Array.from(fileList).filter(
+      (f) => f.type.startsWith('image/') || /\.(jpe?g|png|webp|gif|bmp|avif)$/i.test(f.name),
+    );
     if (files.length === 0) return;
     const activeProp = get().activePropertyId;
     const defaultPropIds =
@@ -93,7 +93,6 @@ export const useUiStore = create<UiStore>((set, get) => ({
       pendingPhotoImport: {
         files,
         defaultPropIds,
-        defaultSelectType: context?.selectType ?? 'main',
         defaultPosition: context?.position ?? '',
       },
     });

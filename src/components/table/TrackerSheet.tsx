@@ -24,7 +24,6 @@ import { useProperties } from '@/components/ui/hooks';
 import { useFileImport } from '@/components/grid/useFileImport';
 import { pct } from '@/lib/format';
 import { TrackerRow, type SlotOption } from './TrackerRow';
-import { useRef } from 'react';
 
 type SortKey = 'order' | 'shotNum' | 'position' | 'retoucher';
 
@@ -70,12 +69,9 @@ export function TrackerSheet() {
   const clearPinnedRows = useTrackerStore((s) => s.clearPinnedRows);
   const header = useTrackerStore(useShallow((s) => s.doc.header));
   const setHeader = useTrackerStore((s) => s.setHeader);
-  const addRow = useTrackerStore((s) => s.addRow);
   const openRow = useTrackerStore((s) => s.openRow);
-  const openCompare = useUiStore((s) => s.openCompare);
   const properties = useProperties();
-  const { promptAndImportFiles, duplicateAndPickPhoto } = useFileImport();
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const { duplicateAndPickPhoto } = useFileImport();
 
   const [activeTab, setActiveTab] = useState<string>(() => properties[0]?.id ?? TAB_ALL);
   const [groupBySlot, setGroupBySlot] = useState<boolean>(true);
@@ -323,13 +319,6 @@ export function TrackerSheet() {
 
   const totalCols = doc.sheet.showThumbnails ? 12 : 11;
 
-  const defaultNewShotPropId = focusedProp?.id ?? properties[0]?.id ?? null;
-
-  const handleAddShot = () => {
-    const id = addRow(defaultNewShotPropId ? { propIds: [defaultNewShotPropId] } : undefined);
-    openRow(id);
-  };
-
   return (
     <div className="view-col">
       <FilterBar shown={visible.length} total={rowIds.length}>
@@ -338,44 +327,6 @@ export function TrackerSheet() {
             Original order
           </button>
         )}
-        <button className="btn" onClick={() => openCompare()}>
-          ⇄ Compare
-        </button>
-        <button
-          className="btn"
-          onClick={handleAddShot}
-          title={
-            focusedProp
-              ? `Add a new shot to ${focusedProp.name} (N)`
-              : 'Add a new shot to the primary property (N)'
-          }
-        >
-          + Add shot
-        </button>
-        <button
-          type="button"
-          className="btn btn-primary"
-          onClick={() => fileInputRef.current?.click()}
-          title="Import photos and choose property"
-        >
-          Add photos…
-        </button>
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept="image/*"
-          multiple
-          hidden
-          onChange={(e) => {
-            if (e.target.files && e.target.files.length > 0) {
-              promptAndImportFiles(
-                e.target.files,
-                defaultNewShotPropId ? { propIds: [defaultNewShotPropId] } : undefined,
-              );
-            }
-            e.target.value = '';
-          }}
-        />
       </FilterBar>
 
       {/* Property Focus Tabs + Slot Hierarchy Controls */}
@@ -662,21 +613,6 @@ export function TrackerSheet() {
                                     title={`Duplicate ${posLabelSingular} ${slot.position || 'shot'} general data as an Alt and choose a replacement photo`}
                                   >
                                     + Add Alt
-                                  </button>
-                                )}
-                                {!isUnplaced && slot.mains.length + slot.alts.length > 1 && (
-                                  <button
-                                    type="button"
-                                    className="btn btn-sm slot-bar-btn"
-                                    onClick={() =>
-                                      openCompare({
-                                        propId: focusedProp.id,
-                                        position: slot.position,
-                                      })
-                                    }
-                                    title={`Open ${posLabelSingular} ${slot.position} in Side-by-Side Cull & Compare`}
-                                  >
-                                    ⇄ Compare {posLabelSingular} ({slot.mains.length + slot.alts.length})
                                   </button>
                                 )}
                                 {slot.alts.length > 0 && (

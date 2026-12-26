@@ -41,7 +41,7 @@ export function Inspector() {
   const deleteRows = useTrackerStore((s) => s.deleteRows);
   const openProperties = useUiStore((s) => s.openProperties);
   const properties = useProperties();
-  const { importInto, duplicateAndPickPhoto } = useFileImport();
+  const { importInto } = useFileImport();
   const fileRef = useRef<HTMLInputElement>(null);
 
   if (!row || !rowId) return null;
@@ -117,33 +117,33 @@ export function Inspector() {
               src={reviewUrl}
               alt=""
               style={{ cursor: 'zoom-in' }}
-              title="Click to open high-res Review & Markup Light Booth"
-              onClick={() => useUiStore.getState().openQcMarkup(rowId, sides[0] ?? properties[0]?.id ?? 'mag')}
+              title="Click to open Full Screen shot review (Space)"
+              onClick={() => useUiStore.getState().openFullScreen(rowId, sides[0] ?? properties[0]?.id ?? 'mag')}
             />
           ) : (
             <div className="preview-empty">No photo — drop or click below</div>
           )}
           <div className="row-gap">
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() => useUiStore.getState().openFullScreen(rowId, sides[0] ?? properties[0]?.id ?? 'mag')}
+              title="Open full-screen review & inline editor (Space)"
+            >
+              Full Screen
+            </button>
             {(reviewUrl || row.elvisAssetId) && (
               <button
                 type="button"
-                className="btn btn-sm btn-primary"
+                className="btn btn-sm"
                 onClick={() => useUiStore.getState().openQcMarkup(rowId, sides[0] ?? properties[0]?.id ?? 'mag')}
                 title="Open high-resolution preview & executive markup studio"
               >
-                Review / Markup
+                QC Markup
               </button>
             )}
             <button className="btn btn-sm" onClick={() => fileRef.current?.click()}>
               {reviewUrl ? 'Replace photo' : 'Add photo'}
-            </button>
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => duplicateAndPickPhoto(rowId, sides[0])}
-              title="Duplicate this shot's slide/spread, description, and shot type as an Alt and choose a replacement photo"
-            >
-              + Duplicate as Alt…
             </button>
           </div>
           <input

@@ -18,8 +18,12 @@ export function IdentityDialog({ onDone, required }: { onDone: () => void; requi
     const trimmed = name.trim();
     if (!trimmed) return;
     setIdentity({ name: trimmed, role });
+    const store = useTrackerStore.getState();
     if (role === 'staff') {
-      useTrackerStore.getState().registerStaffMember(trimmed);
+      store.registerStaffMember(trimmed);
+    }
+    if (role !== 'admin' && (store.view === 'sheet' || store.view === 'analytics')) {
+      store.setView('layout');
     }
     onDone();
   };
@@ -43,9 +47,16 @@ export function IdentityDialog({ onDone, required }: { onDone: () => void; requi
           <button type="button" className={role === 'executive' ? 'seg-active' : ''} onClick={() => setRole('executive')}>
             Executive
           </button>
+          <button type="button" className={role === 'admin' ? 'seg-active' : ''} onClick={() => setRole('admin')}>
+            Admin
+          </button>
         </div>
         <span className="muted small">
-          An executive's comments default to concerns, which stay open until someone on the team resolves them.
+          {role === 'admin'
+            ? 'Admins get full access to Layout and Overview, plus the Production Sheet and Analytics views.'
+            : role === 'executive'
+              ? "An executive's comments default to concerns, which stay open until someone on the team resolves them."
+              : 'Production staff work in Layout and Overview and appear in the retoucher assignment list.'}
         </span>
       </div>
       <div className="modal-actions">

@@ -55,7 +55,14 @@ import { newId } from '@/lib/compat';
  * version is uploaded for physical print recheck).
  */
 
-export const SCHEMA_VERSION = 7;
+/*
+ * Version 8: `slotTemplates` stores an optional page/spread mockup background
+ * image (`imageHash` into `doc.assets`) and user-defined replaceable photo box
+ * (`box`: x, y, w, h percentages) per `(propertyId, position)` slot, stamped
+ * with `t` so page previews merge across sites via deltas and Elvis.
+ */
+
+export const SCHEMA_VERSION = 8;
 
 /* ------------------------------------------------------------------ *
  * Pipeline
@@ -444,7 +451,7 @@ export function rowFieldPaths(row: ShotRow): RowFieldPath[] {
  * Comments — how an executive's concerns reach the people doing the work
  * ------------------------------------------------------------------ */
 
-export type Role = 'executive' | 'staff';
+export type Role = 'executive' | 'staff' | 'admin';
 export type CommentKind = 'concern' | 'note';
 
 /**
@@ -646,7 +653,7 @@ export function normalizeRow(raw: unknown, fallbackId?: string): ShotRow {
       kind: c.kind === 'concern' ? 'concern' : 'note',
       text: c.text,
       author: String(c.author ?? ''),
-      role: c.role === 'executive' ? 'executive' : 'staff',
+      role: c.role === 'executive' ? 'executive' : c.role === 'admin' ? 'admin' : 'staff',
       at: Number(c.at ?? 0),
       side: isPropertyId(c.side) ? c.side : null,
       replyTo: typeof c.replyTo === 'string' ? c.replyTo : null,
@@ -899,6 +906,98 @@ export function mergeNotifications(
   return { notifications: out ?? local, changed };
 }
 
+/* ------------------------------------------------------------------ *
+ * Slot Page Layout Templates — background spread/slide + replaceable box
+ * ------------------------------------------------------------------ */
+
+/** Normalized 0..100% rectangle inside a slot's page background image. */
+export interface SlotBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface SlotTemplate {
+  /** Asset hash in `doc.assets` for the page/spread background ('' = cleared). */
+  imageHash: string;
+  /** Replaceable photo box inside the page background (0..100%). Null = not set yet. */
+  box: SlotBox | null;
+  /** Last edit stamp so slot templates merge across sites by newest edit. */
+  t: FieldStamp | null;
+}
+
+/** Canonical key for a slot template: `<propertyId>::<lowercased position>`. */
+export function slotTemplateKey(side: Side, position: string): string {
+  return `${side}::${position.trim().toLowerCase()}`;
+}
+
+function clampPct(v: unknown, min: number, max: number, fallback: number): number {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n * 100) / 100)) : fallback;
+}
+
+export function normalizeSlotBox(raw: unknown): SlotBox | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Partial<SlotBox>;
+  const x = clampPct(r.x, 0, 98, NaN);
+  const y = clampPct(r.y, 0, 98, NaN);
+  const w = clampPct(r.w, 2, 100, NaN);
+  const h = clampPct(r.h, 2, 100, NaN);
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h)) return null;
+  return {
+    x,
+    y,
+    w: Math.min(w, Math.round((100 - x) * 100) / 100),
+    h: Math.min(h, Math.round((100 - y) * 100) / 100),
+  };
+}
+
+export function normalizeSlotTemplates(raw: unknown): Record<string, SlotTemplate> {
+  const out: Record<string, SlotTemplate> = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (!key || !key.includes('::') || !val || typeof val !== 'object') continue;
+    const r = val as Partial<SlotTemplate>;
+    const imageHash = typeof r.imageHash === 'string' ? r.imageHash.trim() : '';
+    const box = normalizeSlotBox(r.box);
+    const t = r.t && typeof r.t === 'object' && typeof r.t.t === 'number' ? (r.t as FieldStamp) : null;
+    if (!imageHash && !t) continue;
+    out[key] = { imageHash, box, t };
+  }
+  return out;
+}
+
+export function mergeSlotTemplates(
+  local: Record<string, SlotTemplate> | undefined,
+  incoming: Record<string, SlotTemplate> | undefined,
+): { slotTemplates: Record<string, SlotTemplate>; changed: number } {
+  const base = local ?? {};
+  if (!incoming || Object.keys(incoming).length === 0) {
+    return { slotTemplates: base, changed: 0 };
+  }
+  let out: Record<string, SlotTemplate> | null = null;
+  let changed = 0;
+  for (const [key, theirs] of Object.entries(incoming)) {
+    const ours = base[key];
+    const wins = !ours || (theirs.t !== null && isNewerStamp(theirs.t, ours.t));
+    if (!wins) continue;
+    if (
+      ours &&
+      ours.imageHash === theirs.imageHash &&
+      JSON.stringify(ours.box) === JSON.stringify(theirs.box) &&
+      ours.t?.t === theirs.t?.t &&
+      ours.t?.d === theirs.t?.d
+    ) {
+      continue;
+    }
+    out = out ?? { ...base };
+    out[key] = theirs;
+    changed++;
+  }
+  return { slotTemplates: out ?? base, changed };
+}
+
 export interface TrackerDocument {
   schemaVersion: number;
   header: Header;
@@ -930,6 +1029,8 @@ export interface TrackerDocument {
   notifications: Record<string, ReviewNotification>;
   /** Custom team rules added to the Pre-QC Retoucher Watchlist. */
   watchlistCustom?: string[];
+  /** Per-slot page/spread layout background mockups with replaceable photo boxes. */
+  slotTemplates: Record<string, SlotTemplate>;
 }
 
 export function emptyDocument(): TrackerDocument {
@@ -948,6 +1049,7 @@ export function emptyDocument(): TrackerDocument {
     staffRoster: [],
     notifications: {},
     watchlistCustom: [],
+    slotTemplates: {},
   };
 }
 
@@ -1024,6 +1126,7 @@ function hydrate(raw: Record<string, unknown>): TrackerDocument {
     staffRoster: normalizeStaffRoster(raw.staffRoster),
     notifications: normalizeNotifications(raw.notifications),
     watchlistCustom: normalizeStaffRoster(raw.watchlistCustom),
+    slotTemplates: normalizeSlotTemplates(raw.slotTemplates),
   };
 }
 
@@ -1195,6 +1298,9 @@ export function pruneUnusedAssets(doc: TrackerDocument): TrackerDocument {
       const refHash = row.tracks[side]?.qcRejectRefHash;
       if (refHash) used.add(refHash);
     }
+  }
+  for (const tpl of Object.values(doc.slotTemplates ?? {})) {
+    if (tpl?.imageHash) used.add(tpl.imageHash);
   }
   const keys = Object.keys(doc.assets);
   if (keys.every((k) => used.has(k))) return doc;

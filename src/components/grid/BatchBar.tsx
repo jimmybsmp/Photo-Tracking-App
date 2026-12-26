@@ -1,6 +1,5 @@
 import { useState } from 'react';
 import { useTrackerStore, type SideTarget } from '@/state/useTrackerStore';
-import { useUiStore } from '@/state/ui';
 import { useShallow } from 'zustand/react/shallow';
 import { PIPELINE_STAGES, STAGE_LABELS, type PipelineStage } from '@/state/schema';
 import { useIdentity, useProperties, useRetouchers } from '@/components/ui/hooks';
@@ -33,17 +32,6 @@ export function BatchBar() {
   return (
     <div className="batchbar no-print">
       <span className="batch-count">{selected.length} selected</span>
-
-      {selected.length >= 2 && (
-        <button
-          type="button"
-          className="btn btn-primary btn-sm"
-          onClick={() => useUiStore.getState().openCompare({ rowIds: selected, propId: side === 'active' ? undefined : side })}
-          title="Compare selected shots side-by-side (Space)"
-        >
-          Compare ({selected.length})
-        </button>
-      )}
 
       <select className="field field-select" value={side} onChange={(e) => setSide(e.target.value)} title="Which property these changes apply to">
         <option value="active">In every property it runs in</option>

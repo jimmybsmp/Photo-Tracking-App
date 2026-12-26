@@ -67,6 +67,8 @@
   }
   .layout-page,
   .lc-frame,
+  .lc-outline-badge,
+  .comp-page-frame,
   .slot-num,
   .tile-reject,
   .layout-slot-unplaced,
@@ -79,6 +81,7 @@
   }
   .lc-actions,
   .lc-prod-deck,
+  .lc-inline-editor,
   .lc-order-controls {
     display: none !important;
   }

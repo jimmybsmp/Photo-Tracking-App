@@ -3,6 +3,7 @@ import { buildDelta, mergeDelta } from './delta';
 import { getLastDeltaExportAt, setLastDeltaExportAt } from './deltaCursor';
 import { desktop } from './desktop';
 import { clearRecovery } from './autosave';
+import { getIdentity } from './identity';
 import {
   buildOpticPlanStatusExport,
   mergeOpticPlanPackage,
@@ -46,16 +47,18 @@ export async function saveAction(forceDialog = false) {
   toast(`Saved ${path.split('/').pop()}`, 'good');
 }
 
-/** Print what's printable: the Layout or Analytics page when open, else the Sheet. */
-function onSheet(run: () => void) {
+/** Print what's printable: Layout, Sheet, or Analytics when open, else Layout (or Sheet for Admin). */
+function onPrintable(run: () => void) {
   const v = store().view;
-  if (v !== 'layout' && v !== 'analytics') store().setView('sheet');
-  // Let the sheet render before the print engine snapshots the page.
+  if (v !== 'layout' && v !== 'sheet' && v !== 'analytics') {
+    store().setView(getIdentity()?.role === 'admin' ? 'sheet' : 'layout');
+  }
+  // Let the view render before the print engine snapshots the page.
   requestAnimationFrame(() => requestAnimationFrame(run));
 }
 
 export function printAction() {
-  onSheet(() => {
+  onPrintable(() => {
     const bridge = desktop();
     if (bridge) void bridge.print();
     else window.print();
@@ -63,7 +66,7 @@ export function printAction() {
 }
 
 export function exportPdfAction() {
-  onSheet(() => {
+  onPrintable(() => {
     const bridge = desktop();
     if (bridge) void bridge.exportPdf(suggestedFileName(store().doc, ''));
   });
@@ -72,14 +75,22 @@ export function exportPdfAction() {
 export async function exportDeltaAction() {
   const doc = store().doc;
   const delta = buildDelta(doc, getLastDeltaExportAt());
-  if (Object.keys(delta.rows).length === 0 && Object.keys(delta.deletedRowIds).length === 0) {
+  const changedRows = Object.keys(delta.rows).length;
+  const deletedRows = Object.keys(delta.deletedRowIds).length;
+  const changedTemplates = Object.keys(delta.slotTemplates ?? {}).length;
+  if (changedRows === 0 && deletedRows === 0 && changedTemplates === 0) {
     toast('Nothing has changed since the last delta export.');
     return;
   }
   const path = await saveDelta(delta, doc);
   if (path) {
     setLastDeltaExportAt(delta.exportedAt);
-    toast(`Exported ${Object.keys(delta.rows).length} changed shot(s)`, 'good');
+    toast(
+      changedRows > 0
+        ? `Exported ${changedRows} changed shot(s)`
+        : `Exported ${changedTemplates} page layout change(s)`,
+      'good',
+    );
   }
 }
 

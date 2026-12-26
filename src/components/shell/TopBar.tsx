@@ -2,9 +2,10 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
   Columns2,
-  Grid3x3,
+  ImagePlus,
   Keyboard,
   LayoutDashboard,
+  Plus,
   Redo2,
   Table2,
   Undo2,
@@ -25,6 +26,7 @@ import {
   saveAction,
 } from '@/lib/fileActions';
 import { useIdentity, useProperties } from '@/components/ui/hooks';
+import { useFileImport } from '@/components/grid/useFileImport';
 import { useUiStore } from '@/state/ui';
 import { isRejected, openConcerns } from '@/state/selectors';
 import { toast } from '@/lib/toast';
@@ -87,12 +89,11 @@ async function downloadReleaseFile(
   }
 }
 
-const VIEWS: Array<{ id: ViewMode; label: string; Icon: typeof LayoutDashboard }> = [
-  { id: 'overview', label: 'Overview', Icon: LayoutDashboard },
-  { id: 'shots', label: 'Shots', Icon: Grid3x3 },
+const ALL_VIEWS: Array<{ id: ViewMode; label: string; Icon: typeof LayoutDashboard; adminOnly?: boolean }> = [
   { id: 'layout', label: 'Layout', Icon: Columns2 },
-  { id: 'sheet', label: 'Sheet', Icon: Table2 },
-  { id: 'analytics', label: 'Analytics', Icon: BarChart3 },
+  { id: 'overview', label: 'Overview', Icon: LayoutDashboard },
+  { id: 'sheet', label: 'Sheet', Icon: Table2, adminOnly: true },
+  { id: 'analytics', label: 'Analytics', Icon: BarChart3, adminOnly: true },
 ];
 
 export function TopBar({
@@ -106,16 +107,27 @@ export function TopBar({
 }) {
   const view = useTrackerStore((s) => s.view);
   const setView = useTrackerStore((s) => s.setView);
+  const addRow = useTrackerStore((s) => s.addRow);
+  const openRow = useTrackerStore((s) => s.openRow);
   const event = useTrackerStore((s) => s.doc.header.event);
   const setHeader = useTrackerStore((s) => s.setHeader);
   const rowIds = useTrackerStore((s) => s.doc.rowIds);
   const rows = useTrackerStore((s) => s.doc.rows);
   const dirty = useTrackerStore((s) => s.revision !== s.savedRevision);
   const path = useTrackerStore((s) => s.currentPath);
+  const activePropertyId = useUiStore((s) => s.activePropertyId);
   const properties = useProperties();
   const { undo: canUndo, redo: canRedo } = useHistoryFlags();
   const identity = useIdentity();
+  const { promptAndImportFiles } = useFileImport();
+  const addPhotosRef = useRef<HTMLInputElement>(null);
   const [dlStatus, setDlStatus] = useState<string | null>(null);
+
+  const isAdmin = identity?.role === 'admin';
+  const visibleViews = useMemo(
+    () => ALL_VIEWS.filter((v) => !v.adminOnly || isAdmin),
+    [isAdmin],
+  );
 
   const tabCounts = useMemo(() => {
     let alerts = 0;
@@ -126,6 +138,23 @@ export function TopBar({
     }
     return { shots: rowIds.length, alerts };
   }, [rowIds, rows, properties]);
+
+  const targetPropId =
+    (activePropertyId && properties.some((p) => p.id === activePropertyId)
+      ? activePropertyId
+      : properties[0]?.id) ?? null;
+
+  const handleNewShot = () => {
+    const id = addRow(targetPropId ? { propIds: [targetPropId] } : undefined);
+    if (view !== 'layout' && view !== 'sheet') {
+      setView('layout');
+    }
+    if (targetPropId) {
+      useUiStore.getState().setActivePropertyId(targetPropId);
+      useUiStore.getState().setFocusedShot({ rowId: id, side: targetPropId });
+    }
+    openRow(id);
+  };
 
   return (
     <header className="topbar no-print">
@@ -151,10 +180,10 @@ export function TopBar({
       </div>
 
       <nav className="tabs" role="tablist">
-        {VIEWS.map((v, idx) => {
+        {visibleViews.map((v, idx) => {
           const Icon = v.Icon;
           const badge =
-            v.id === 'shots' && tabCounts.shots > 0
+            v.id === 'layout' && tabCounts.shots > 0
               ? String(tabCounts.shots)
               : v.id === 'overview' && tabCounts.alerts > 0
                 ? String(tabCounts.alerts)
@@ -180,6 +209,42 @@ export function TopBar({
       </nav>
 
       <div className="topbar-right">
+        <div className="topbar-add-group">
+          <button
+            type="button"
+            className="btn btn-primary btn-sm topbar-new-shot-btn"
+            onClick={handleNewShot}
+            title={`Add a new shot to ${properties.find((p) => p.id === targetPropId)?.name ?? 'active property'} (N)`}
+          >
+            <Plus size={13} strokeWidth={2.4} />
+            <span>New Shot</span>
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm topbar-add-photos-btn"
+            onClick={() => addPhotosRef.current?.click()}
+            title="Import photo files as new shots"
+          >
+            <ImagePlus size={13} strokeWidth={2.1} />
+            <span>Photos</span>
+          </button>
+          <input
+            ref={addPhotosRef}
+            type="file"
+            accept="image/*"
+            multiple
+            hidden
+            onChange={(e) => {
+              if (e.target.files && e.target.files.length > 0) {
+                promptAndImportFiles(
+                  e.target.files,
+                  targetPropId ? { propIds: [targetPropId] } : undefined,
+                );
+              }
+              e.target.value = '';
+            }}
+          />
+        </div>
         <button className="icon-btn" onClick={undo} disabled={!canUndo} title={`Undo (${MOD}Z)`}>
           <Undo2 size={14} />
         </button>
@@ -195,6 +260,7 @@ export function TopBar({
           <span className="user-avatar">{(identity?.name || '?').slice(0, 1).toUpperCase()}</span>
           <span className="user-name">{identity?.name || 'Set your name'}</span>
           {identity?.role === 'executive' && <span className="role-badge">Exec</span>}
+          {identity?.role === 'admin' && <span className="role-badge role-badge-admin">Admin</span>}
         </button>
       </div>
     </header>

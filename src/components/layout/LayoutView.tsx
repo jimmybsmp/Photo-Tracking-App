@@ -8,48 +8,72 @@ import {
   type DragEvent as ReactDragEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
+import {
+  Bell,
+  Crop as CropIcon,
+  ImagePlus,
+  LayoutTemplate,
+  Maximize2,
+  PenTool,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { useTrackerStore } from '@/state/useTrackerStore';
 import { useUiStore } from '@/state/ui';
 import {
-  currentMilestone,
+  activeSides,
   layoutSlots,
+  openConcerns,
   qcMarkupProgress,
-  rejectLabel,
-  rejectsOf,
   sideStatusLabel,
 } from '@/state/selectors';
 import { propertyStyle } from '@/state/properties';
 import {
   MAX_CROP_ZOOM,
   STAGE_LABELS,
+  slotTemplateKey,
   stagePath,
   trackOf,
   trackPath,
   type Crop,
   type PipelineStage,
   type PropertyDef,
+  type ShotType,
 } from '@/state/schema';
 import { stampTime } from '@/lib/format';
 import { useIdentity, useProperties, useRetouchers } from '@/components/ui/hooks';
 import { useFileImport } from '@/components/grid/useFileImport';
+import { ElvisLink } from '@/components/inspector/ElvisLink';
+import {
+  CompositePageFrame,
+  NO_CROP,
+  SlotPagePreview,
+  placement,
+  shotOutlineStatus,
+  type ShotOutlineId,
+} from './SlotPagePreview';
 
 /**
- * The Layout page: one property at a time, slot by slot — spread 1, spread 2,
- * … — with the select large on the left and its alts beside it on the right,
- * so the whole run of a publication can be looked at AND tracked as pictures.
+ * The Layout workspace — the main default view of PhotoTrack.
  *
- * Each photo sits in a fixed frame and can be framed in on its subject: press
- * Crop, drag to move, scroll (or the slider) to zoom. Every card also has
- * direct production controls (Retoucher picker, 1–5 stage buttons, QC Reject /
- * Markup launcher) and Alts can be re-ordered via drag-and-drop or ← / → buttons.
+ * One property at a time, slot by slot (Spread 1, Slide 2, …):
+ * - Left column: Spread/Slide label + Page Layout Preview with a user-defined
+ *   replaceable photo box so every Select and Alt previews inside the real page.
+ * - Middle: Main Select card(s) with bold color outlines for QC OK, Final OK,
+ *   and Rejects.
+ * - Right: Alt Shots row with "+ Add Alt" as the sole way to add an Alt.
+ * - Click any card to edit key options in-place right on the card (no sidebar),
+ *   or press Spacebar for full-screen high-res review & full editing.
  */
 
 type Size = 's' | 'm' | 'l';
 type Shape = 'landscape' | 'portrait' | 'square';
+type CardRenderMode = 'layout' | 'photo';
+type OutlineFilter = 'all' | Exclude<ShotOutlineId, 'none'>;
 
 const SIZES: Record<Size, { label: string; main: number }> = {
-  s: { label: 'S', main: 240 },
-  m: { label: 'M', main: 330 },
+  s: { label: 'S', main: 250 },
+  m: { label: 'M', main: 340 },
   l: { label: 'L', main: 460 },
 };
 const SHAPES: Record<Shape, { label: string; ratio: number }> = {
@@ -57,13 +81,11 @@ const SHAPES: Record<Shape, { label: string; ratio: number }> = {
   portrait: { label: 'Portrait', ratio: 2 / 3 },
   square: { label: 'Square', ratio: 1 },
 };
-/** Alts beside a select, as a share of the select's width. */
-const ALT_SCALE = 0.72;
+const ALT_SCALE = 0.76;
 
 /** Module-level drag payload so dragOver can inspect the dragged card across browsers. */
 let activeLayoutDrag: { rowId: string; propId: string; position: string; kind: 'main' | 'alt' } | null = null;
 
-/** A viewer's own preference — remembered on this computer, never in the project. */
 function usePref<T extends string>(key: string, fallback: T, allowed: readonly string[]): [T, (v: T) => void] {
   const [value, setValue] = useState<T>(() => {
     try {
@@ -78,7 +100,7 @@ function usePref<T extends string>(key: string, fallback: T, allowed: readonly s
     try {
       localStorage.setItem(`phototrack.layout.${key}`, v);
     } catch {
-      /* private mode: just not remembered */
+      /* private mode */
     }
   };
   return [value, set];
@@ -88,28 +110,108 @@ export function LayoutView() {
   const doc = useTrackerStore((s) => s.doc);
   const retoucherFilter = useTrackerStore((s) => s.filters.retoucher);
   const setFilters = useTrackerStore((s) => s.setFilters);
-  const addRow = useTrackerStore((s) => s.addRow);
-  const openRow = useTrackerStore((s) => s.openRow);
+  const activeRowId = useTrackerStore((s) => s.activeRowId);
+  const storeActivePropId = useUiStore((s) => s.activePropertyId);
+  const focusedShot = useUiStore((s) => s.focusedShot);
   const properties = useProperties();
   const identity = useIdentity();
   const retouchers = useRetouchers();
   const { promptAndImportFiles, duplicateAndPickPhoto } = useFileImport();
-  const fileInputRef = useRef<HTMLInputElement>(null);
+
   const [chosen, setChosen] = usePref<string>('property', properties[0]?.id ?? '', properties.map((p) => p.id));
   const [size, setSize] = usePref<Size>('size', 'm', Object.keys(SIZES));
   const [shape, setShape] = usePref<Shape>('shape', 'landscape', Object.keys(SHAPES));
+  const [cardMode, setCardMode] = usePref<CardRenderMode>('cardMode', 'layout', ['layout', 'photo']);
+  const [outlineFilter, setOutlineFilter] = useState<OutlineFilter>('all');
+  const [hoveredSlotRow, setHoveredSlotRow] = useState<Record<string, string | null>>({});
+  const [dropSlotKey, setDropSlotKey] = useState<string | null>(null);
+
+  // Sync property selection if Overview, TopBar, or ImportPhotosModal switches activePropertyId.
+  useEffect(() => {
+    if (storeActivePropId && properties.some((p) => p.id === storeActivePropId) && storeActivePropId !== chosen) {
+      setChosen(storeActivePropId);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [storeActivePropId, properties]);
+
   const prop = properties.find((p) => p.id === chosen) ?? properties[0];
 
   useEffect(() => {
-    if (prop?.id) {
+    if (prop?.id && useUiStore.getState().activePropertyId !== prop.id) {
       useUiStore.getState().setActivePropertyId(prop.id);
     }
   }, [prop?.id]);
 
-  const slots = useMemo(
+  // Clear local slot drop highlight reliably on any drop or dragend anywhere in the window.
+  useEffect(() => {
+    const clear = () => setDropSlotKey(null);
+    window.addEventListener('drop', clear, true);
+    window.addEventListener('dragend', clear, true);
+    return () => {
+      window.removeEventListener('drop', clear, true);
+      window.removeEventListener('dragend', clear, true);
+    };
+  }, []);
+
+  const allSlots = useMemo(
     () => (prop ? layoutSlots(doc, prop.id, retoucherFilter) : []),
     [doc, prop, retoucherFilter],
   );
+
+  // Existing slot names for autocomplete inside card inline editors
+  const existingPositions = useMemo(() => {
+    const out: string[] = [];
+    for (const s of allSlots) {
+      if (s.position) out.push(s.position);
+    }
+    return out;
+  }, [allSlots]);
+
+  // Status outline counts across this property for the interactive legend/filter bar
+  const outlineCounts = useMemo(() => {
+    const counts: Record<Exclude<ShotOutlineId, 'none'>, number> = {
+      'qc-ok': 0,
+      'final-ok': 0,
+      reject: 0,
+      reqc: 0,
+    };
+    if (!prop) return counts;
+    for (const sl of allSlots) {
+      for (const id of [...sl.mains, ...sl.alts]) {
+        const row = doc.rows[id];
+        if (!row) continue;
+        const st = shotOutlineStatus(row, prop.id).id;
+        if (st !== 'none') counts[st]++;
+      }
+    }
+    return counts;
+  }, [allSlots, doc.rows, prop]);
+
+  // Apply outline filter if active
+  const slots = useMemo(() => {
+    if (!prop || outlineFilter === 'all') return allSlots;
+    const match = (id: string) => {
+      const r = doc.rows[id];
+      return r ? shotOutlineStatus(r, prop.id).id === outlineFilter : false;
+    };
+    return allSlots
+      .map((sl) => ({
+        position: sl.position,
+        mains: sl.mains.filter(match),
+        alts: sl.alts.filter(match),
+      }))
+      .filter((sl) => sl.mains.length > 0 || sl.alts.length > 0);
+  }, [allSlots, doc.rows, prop, outlineFilter]);
+
+  // Check whether any slot in this property currently has a page layout template with a box
+  const hasAnyTemplate = useMemo(() => {
+    if (!prop) return false;
+    return allSlots.some((sl) => {
+      if (!sl.position) return false;
+      const tpl = doc.slotTemplates?.[slotTemplateKey(prop.id, sl.position)];
+      return Boolean(tpl?.imageHash && doc.assets[tpl.imageHash] && tpl.box);
+    });
+  }, [allSlots, doc.slotTemplates, doc.assets, prop]);
 
   if (!prop) return <div className="empty-state">Add a property to lay out shots.</div>;
 
@@ -120,10 +222,17 @@ export function LayoutView() {
 
   const main = SIZES[size].main;
   const frame = { main, alt: Math.round(main * ALT_SCALE), ratio: SHAPES[shape].ratio };
-  const placed = slots.filter((s) => s.position);
-  const totalMains = slots.reduce((n, s) => n + s.mains.length, 0);
-  const totalAlts = slots.reduce((n, s) => n + s.alts.length, 0);
-  const shots = totalMains + totalAlts;
+  const placed = allSlots.filter((s) => s.position);
+  const totalMains = allSlots.reduce((n, s) => n + s.mains.length, 0);
+  const totalAlts = allSlots.reduce((n, s) => n + s.alts.length, 0);
+  const totalShots = totalMains + totalAlts;
+  const shownShots = slots.reduce((n, s) => n + s.mains.length + s.alts.length, 0);
+
+  const selectProp = (id: string) => {
+    setChosen(id);
+    useUiStore.getState().setActivePropertyId(id);
+    setOutlineFilter('all');
+  };
 
   return (
     <div className="view-col">
@@ -132,15 +241,64 @@ export function LayoutView() {
           {properties.map((p) => (
             <button
               key={p.id}
+              type="button"
               className={`prop-toggle ${p.id === prop.id ? 'prop-toggle-on' : ''}`}
               style={propertyStyle(p.color) as CSSProperties}
-              onClick={() => setChosen(p.id)}
+              onClick={() => selectProp(p.id)}
             >
               {p.name}
             </button>
           ))}
         </div>
+
+        {/* Status outline legend & quick filter */}
+        <div className="layout-outline-legend" role="group" aria-label="Status outline filter">
+          <button
+            type="button"
+            className={`outline-chip outline-chip-qc-ok ${outlineFilter === 'qc-ok' ? 'is-active' : ''}`}
+            onClick={() => setOutlineFilter((f) => (f === 'qc-ok' ? 'all' : 'qc-ok'))}
+            title="Bright cyan outline = QC OK (click to filter)"
+          >
+            <span className="outline-dot" />
+            <span>QC OK</span>
+            {outlineCounts['qc-ok'] > 0 && <b>{outlineCounts['qc-ok']}</b>}
+          </button>
+          <button
+            type="button"
+            className={`outline-chip outline-chip-final-ok ${outlineFilter === 'final-ok' ? 'is-active' : ''}`}
+            onClick={() => setOutlineFilter((f) => (f === 'final-ok' ? 'all' : 'final-ok'))}
+            title="Bright green outline = Final OK / Approved (click to filter)"
+          >
+            <span className="outline-dot" />
+            <span>Final OK</span>
+            {outlineCounts['final-ok'] > 0 && <b>{outlineCounts['final-ok']}</b>}
+          </button>
+          <button
+            type="button"
+            className={`outline-chip outline-chip-reject ${outlineFilter === 'reject' ? 'is-active' : ''}`}
+            onClick={() => setOutlineFilter((f) => (f === 'reject' ? 'all' : 'reject'))}
+            title="Bold red outline = QC Reject or Disapproved (click to filter)"
+          >
+            <span className="outline-dot" />
+            <span>Reject</span>
+            {outlineCounts.reject > 0 && <b>{outlineCounts.reject}</b>}
+          </button>
+          {outlineCounts.reqc > 0 && (
+            <button
+              type="button"
+              className={`outline-chip outline-chip-reqc ${outlineFilter === 'reqc' ? 'is-active' : ''}`}
+              onClick={() => setOutlineFilter((f) => (f === 'reqc' ? 'all' : 'reqc'))}
+              title="Amber outline = Ready for Re-QC (click to filter)"
+            >
+              <span className="outline-dot" />
+              <span>Re-QC</span>
+              <b>{outlineCounts.reqc}</b>
+            </button>
+          )}
+        </div>
+
         <span className="spacer" />
+
         <select
           className={`field field-select ${retoucherFilter !== 'all' ? 'field-active' : ''}`}
           value={retoucherFilter}
@@ -160,6 +318,7 @@ export function LayoutView() {
             </optgroup>
           )}
         </select>
+
         {myStaffName && (
           <button
             type="button"
@@ -170,76 +329,65 @@ export function LayoutView() {
             My Shots
           </button>
         )}
-        <div className="segmented segmented-sm" title="Frame shape">
+
+        {hasAnyTemplate && (
+          <div className="segmented segmented-sm" title="Show shots dropped inside each slot's page layout or as plain photos">
+            <button
+              type="button"
+              className={cardMode === 'layout' ? 'seg-active' : ''}
+              onClick={() => setCardMode('layout')}
+            >
+              <LayoutTemplate size={12} /> Page Layout
+            </button>
+            <button
+              type="button"
+              className={cardMode === 'photo' ? 'seg-active' : ''}
+              onClick={() => setCardMode('photo')}
+            >
+              Photo Only
+            </button>
+          </div>
+        )}
+
+        <div className="segmented segmented-sm" title="Frame shape (when showing plain photos)">
           {(Object.keys(SHAPES) as Shape[]).map((k) => (
-            <button key={k} className={shape === k ? 'seg-active' : ''} onClick={() => setShape(k)}>
+            <button key={k} type="button" className={shape === k ? 'seg-active' : ''} onClick={() => setShape(k)}>
               {SHAPES[k].label}
             </button>
           ))}
         </div>
+
         <div className="segmented segmented-sm" title="Picture size">
           {(Object.keys(SIZES) as Size[]).map((k) => (
-            <button key={k} className={size === k ? 'seg-active' : ''} onClick={() => setSize(k)}>
+            <button key={k} type="button" className={size === k ? 'seg-active' : ''} onClick={() => setSize(k)}>
               {SIZES[k].label}
             </button>
           ))}
         </div>
+
         <span className="muted small">
-          {totalMains} select{totalMains === 1 ? '' : 's'} · {totalAlts} alt{totalAlts === 1 ? '' : 's'} · {placed.length}{' '}
+          {totalMains} sel · {totalAlts} alt · {placed.length}{' '}
           {prop.positionLabel.replace(/\s*#$/, '').toLowerCase() || 'slot'}
           {placed.length === 1 ? '' : 's'}
         </span>
-        {shots > 0 && (
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => useUiStore.getState().openCompare({ propId: prop.id })}
-            title="Compare shots side-by-side (Space)"
-          >
-            Cull &amp; Compare
-          </button>
-        )}
-        <button
-          type="button"
-          className="btn btn-sm"
-          onClick={() => openRow(addRow({ propIds: [prop.id] }))}
-          title={`Add a new shot to ${prop.name} (N)`}
-        >
-          + New shot
-        </button>
-        <button
-          type="button"
-          className="btn btn-sm btn-primary"
-          onClick={() => fileInputRef.current?.click()}
-          title={`Import photos into ${prop.name}`}
-        >
-          Add photos…
-        </button>
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept="image/*"
-          multiple
-          hidden
-          onChange={(e) => {
-            if (e.target.files && e.target.files.length > 0) {
-              promptAndImportFiles(e.target.files, { propIds: [prop.id] });
-            }
-            e.target.value = '';
-          }}
-        />
       </div>
 
       <div className="layout-scroll">
         <div className="layout-page" style={propertyStyle(prop.color) as CSSProperties}>
           <header className="layout-head">
-            <h1>{prop.name} — layout</h1>
+            <div className="layout-head-left">
+              <h1>{prop.name} — layout</h1>
+              <span className="muted small no-print">
+                Click any photo to edit in-place · Press <kbd>Space</kbd> for full screen · Drop photos anywhere
+              </span>
+            </div>
             <span className="layout-legend">
               <span className="select-badge select-badge-main">Main Selects ({totalMains})</span>
               <span className="select-badge select-badge-alt">Alt Shots ({totalAlts})</span>
             </span>
           </header>
-          {shots === 0 ? (
+
+          {totalShots === 0 ? (
             <div className="muted center layout-empty">
               {retoucherFilter !== 'all' ? (
                 <div className="layout-empty-filter">
@@ -253,44 +401,78 @@ export function LayoutView() {
                 </div>
               ) : (
                 <div className="layout-empty-filter">
-                  <p>No shots run in {prop.name} yet — drop photos anywhere or add a shot right here.</p>
-                  <div className="row-gap center">
-                    <button type="button" className="btn btn-primary btn-sm" onClick={() => fileInputRef.current?.click()}>
-                      Add photos to {prop.name}…
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => openRow(addRow({ propIds: [prop.id] }))}
-                    >
-                      + New shot in {prop.name}
-                    </button>
-                  </div>
+                  <p>
+                    No shots run in {prop.name} yet — drop photos right onto this page, or click{' '}
+                    <strong>+ New Shot</strong> / <strong>Photos</strong> in the top bar.
+                  </p>
                 </div>
               )}
             </div>
+          ) : shownShots === 0 ? (
+            <div className="muted center layout-empty">
+              <div className="layout-empty-filter">
+                <p>No shots in {prop.name} match that status filter.</p>
+                <button type="button" className="btn btn-sm" onClick={() => setOutlineFilter('all')}>
+                  Show all shots
+                </button>
+              </div>
+            </div>
           ) : (
             slots.map((slot) => {
+              const slotKey = slot.position || '__unplaced__';
               const posLen = slot.position.length;
               const numSizeClass = posLen > 18 ? 'slot-num-xlong' : posLen > 5 ? 'slot-num-long' : '';
               const leadRowId = slot.mains[0] ?? slot.alts[0] ?? null;
+              const slotRowIds = [...slot.mains, ...slot.alts];
+
+              // Determine which shot is currently previewed inside the left-side SlotPagePreview:
+              // hovered card > currently expanded/focused card in this slot > primary Main Select.
+              const hoveredId = hoveredSlotRow[slotKey];
+              const focusedInSlot =
+                (activeRowId && slotRowIds.includes(activeRowId) ? activeRowId : null) ??
+                (focusedShot && focusedShot.side === prop.id && slotRowIds.includes(focusedShot.rowId)
+                  ? focusedShot.rowId
+                  : null);
+              const previewRowId =
+                (hoveredId && slotRowIds.includes(hoveredId) ? hoveredId : null) ??
+                focusedInSlot ??
+                leadRowId;
+              const previewAltIndex = previewRowId ? slot.alts.indexOf(previewRowId) : -1;
+              const previewLabel = previewRowId
+                ? previewAltIndex >= 0
+                  ? slot.alts.length > 1
+                    ? `Alt #${previewAltIndex + 1}`
+                    : 'Alt'
+                  : 'Select'
+                : undefined;
+
+              const slotTpl = slot.position ? doc.slotTemplates?.[slotTemplateKey(prop.id, slot.position)] : undefined;
+              const slotBgAsset = slotTpl?.imageHash ? doc.assets[slotTpl.imageHash] : undefined;
+              const useCompositeCards = Boolean(cardMode === 'layout' && slotBgAsset && slotTpl?.box);
+
               return (
                 <section
-                  key={slot.position || '—'}
-                  className={`layout-slot ${slot.position ? '' : 'layout-slot-unplaced'}`}
+                  key={slotKey}
+                  className={`layout-slot ${slot.position ? '' : 'layout-slot-unplaced'} ${dropSlotKey === slotKey ? 'layout-slot-drop' : ''}`}
                   onDragOver={(e) => {
                     if (e.dataTransfer.types.includes('Files')) {
                       e.preventDefault();
+                      if (dropSlotKey !== slotKey) setDropSlotKey(slotKey);
+                    }
+                  }}
+                  onDragLeave={(e) => {
+                    if (e.currentTarget === e.target || !e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      if (dropSlotKey === slotKey) setDropSlotKey(null);
                     }
                   }}
                   onDrop={(e) => {
                     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
                       e.preventDefault();
                       e.stopPropagation();
+                      setDropSlotKey(null);
                       promptAndImportFiles(e.dataTransfer.files, {
                         propIds: [prop.id],
                         position: slot.position,
-                        selectType: 'main',
                       });
                     }
                   }}
@@ -312,22 +494,16 @@ export function LayoutView() {
                         <span className="muted small">No {prop.positionLabel.toLowerCase()} set</span>
                       </>
                     )}
-                    {slot.mains.length + slot.alts.length >= 2 && (
-                      <button
-                        type="button"
-                        className="btn btn-sm slot-compare-btn no-print"
-                        onClick={() =>
-                          useUiStore.getState().openCompare({
-                            propId: prop.id,
-                            position: slot.position,
-                          })
-                        }
-                        title="Compare Select vs Alts for this slot side-by-side"
-                      >
-                        Compare
-                      </button>
-                    )}
+
+                    {/* Page Layout Preview directly under the Spread / Slide heading */}
+                    <SlotPagePreview
+                      prop={prop}
+                      position={slot.position}
+                      previewRowId={previewRowId}
+                      previewLabel={previewLabel}
+                    />
                   </div>
+
                   <div className="slot-mains">
                     <div className="slot-col-header">
                       <span className="select-badge select-badge-main">SELECT</span>
@@ -350,44 +526,35 @@ export function LayoutView() {
                             slotPosition={slot.position}
                             siblingIds={slot.mains}
                             siblingIndex={idx}
+                            slotMainIds={slot.mains}
+                            existingPositions={existingPositions}
+                            useComposite={useCompositeCards}
+                            slotBgAsset={slotBgAsset}
+                            slotBox={slotTpl?.box ?? null}
+                            onHoverChange={(hovering) =>
+                              setHoveredSlotRow((prev) => ({ ...prev, [slotKey]: hovering ? id : null }))
+                            }
                           />
                         ))
                       )}
                     </div>
                   </div>
-                  <div
-                    className="slot-alts"
-                    onDragOver={(e) => {
-                      if (e.dataTransfer.types.includes('Files')) {
-                        e.preventDefault();
-                      }
-                    }}
-                    onDrop={(e) => {
-                      if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        promptAndImportFiles(e.dataTransfer.files, {
-                          propIds: [prop.id],
-                          position: slot.position,
-                          selectType: 'alt',
-                        });
-                      }
-                    }}
-                  >
+
+                  <div className="slot-alts">
                     <div className="slot-col-header">
                       <span className="select-badge select-badge-alt">ALT SHOTS</span>
                       {slot.alts.length > 0 && (
                         <span className="muted small">
                           {slot.alts.length} backup{slot.alts.length === 1 ? '' : 's'}
-                          {slot.alts.length > 1 ? ' · drag or use ← → to reorder' : ''}
+                          {slot.alts.length > 1 ? ' · drag or ← →' : ''}
                         </span>
                       )}
                       {leadRowId && (
                         <button
                           type="button"
-                          className="btn btn-sm btn-ghost slot-add-alt-btn no-print"
+                          className="btn btn-sm slot-add-alt-btn no-print"
                           onClick={() => duplicateAndPickPhoto(leadRowId, prop.id)}
-                          title="Duplicate this slot's general data (slide/spread, description, shot type) as an Alt and choose a photo"
+                          title="Add an Alt shot on this line and pick its photo"
                         >
                           + Add Alt
                         </button>
@@ -395,7 +562,7 @@ export function LayoutView() {
                     </div>
                     <div className="slot-cards-row">
                       {slot.alts.length === 0 ? (
-                        <span className="muted small slot-noalts">No alt shots for this slot</span>
+                        <span className="muted small slot-noalts">No alt shots yet — click + Add Alt on this line</span>
                       ) : (
                         slot.alts.map((id, idx) => (
                           <LayoutCard
@@ -408,6 +575,14 @@ export function LayoutView() {
                             slotPosition={slot.position}
                             siblingIds={slot.alts}
                             siblingIndex={idx}
+                            slotMainIds={slot.mains}
+                            existingPositions={existingPositions}
+                            useComposite={useCompositeCards}
+                            slotBgAsset={slotBgAsset}
+                            slotBox={slotTpl?.box ?? null}
+                            onHoverChange={(hovering) =>
+                              setHoveredSlotRow((prev) => ({ ...prev, [slotKey]: hovering ? id : null }))
+                            }
                           />
                         ))
                       )}
@@ -425,32 +600,6 @@ export function LayoutView() {
 
 /* ------------------------------------------------------------------ */
 
-const NO_CROP: Crop = { x: 50, y: 50, zoom: 1 };
-
-/**
- * Where the photo sits in its frame for a crop: scaled to cover the frame,
- * times the crop's zoom, with the crop's point (percent of the photo) in the
- * middle of the frame — moved only as far as keeps the frame covered.
- * Returns the framing actually shown, so a drag past an edge stops there.
- */
-function placement(crop: Crop | null, frameW: number, frameH: number, natW: number, natH: number) {
-  const c = crop ?? NO_CROP;
-  const scale = Math.max(frameW / natW, frameH / natH) * c.zoom;
-  const w = natW * scale;
-  const h = natH * scale;
-  // The centre point can't come closer to an edge than half the frame.
-  const halfX = (frameW / 2 / w) * 100;
-  const halfY = (frameH / 2 / h) * 100;
-  const x = Math.min(100 - halfX, Math.max(halfX, c.x));
-  const y = Math.min(100 - halfY, Math.max(halfY, c.y));
-  return {
-    shown: { x, y, zoom: c.zoom },
-    w,
-    h,
-    style: { width: w, height: h, left: frameW / 2 - (x / 100) * w, top: frameH / 2 - (y / 100) * h } as CSSProperties,
-  };
-}
-
 function LayoutCardImpl({
   rowId,
   prop,
@@ -460,6 +609,12 @@ function LayoutCardImpl({
   slotPosition,
   siblingIds,
   siblingIndex,
+  slotMainIds,
+  existingPositions,
+  useComposite,
+  slotBgAsset,
+  slotBox,
+  onHoverChange,
 }: {
   rowId: string;
   prop: PropertyDef;
@@ -469,10 +624,17 @@ function LayoutCardImpl({
   slotPosition: string;
   siblingIds: string[];
   siblingIndex: number;
+  slotMainIds: string[];
+  existingPositions: string[];
+  useComposite: boolean;
+  slotBgAsset?: ReturnType<typeof useTrackerStore.getState>['doc']['assets'][string];
+  slotBox: { x: number; y: number; w: number; h: number } | null;
+  onHoverChange: (hovering: boolean) => void;
 }) {
   const row = useTrackerStore((s) => s.doc.rows[rowId]);
   const asset = useTrackerStore((s) => (row?.imageHash ? s.doc.assets[row.imageHash] : undefined));
-  const active = useTrackerStore((s) => s.activeRowId === rowId);
+  const expanded = useTrackerStore((s) => s.activeRowId === rowId);
+  const isFocused = useUiStore((s) => s.focusedShot?.rowId === rowId && s.focusedShot?.side === prop.id);
   const setField = useTrackerStore((s) => s.setField);
   const toggleStage = useTrackerStore((s) => s.toggleStage);
   const setQcDecision = useTrackerStore((s) => s.setQcDecision);
@@ -480,43 +642,76 @@ function LayoutCardImpl({
   const moveRowAmongSiblings = useTrackerStore((s) => s.moveRowAmongSiblings);
   const reorderRow = useTrackerStore((s) => s.reorderRow);
   const openRow = useTrackerStore((s) => s.openRow);
+  const deleteRows = useTrackerStore((s) => s.deleteRows);
+
   const identity = useIdentity();
+  const properties = useProperties();
   const retouchers = useRetouchers();
-  const { importInto, duplicateAndPickPhoto } = useFileImport();
-  const [editing, setEditing] = useState(false);
+  const { importInto } = useFileImport();
+
+  const [cropEditing, setCropEditing] = useState(false);
   const [loadedDim, setLoadedDim] = useState<{ w: number; h: number } | null>(null);
   const [dragTarget, setDragTarget] = useState<'before' | 'after' | 'swap' | null>(null);
+  const [fileDropOver, setFileDropOver] = useState(false);
+  const [showElvisInline, setShowElvisInline] = useState(false);
+
+  const cardRef = useRef<HTMLElement>(null);
   const frameRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
-  // The framing while it's being changed — drawn straight to the image and
-  // saved once when the drag ends, never a store update per mouse move.
+  const replacePhotoRef = useRef<HTMLInputElement>(null);
   const live = useRef<Crop | null>(null);
   const drag = useRef<{ x: number; y: number; start: Crop } | null>(null);
 
   const saved = row ? trackOf(row, prop.id).crop : null;
-  const needsHighRes = editing || (saved?.zoom ?? 1) > 1.35 || width >= 400;
+  const savedPos = row ? trackOf(row, prop.id).position : '';
+  const [posDraft, setPosDraft] = useState(savedPos);
+
+  useEffect(() => {
+    setPosDraft(savedPos);
+  }, [savedPos]);
+
+  useEffect(() => {
+    live.current = saved;
+  }, [saved]);
+
+  // Auto-scroll newly focused/expanded card gently into view
+  useEffect(() => {
+    if (expanded && cardRef.current) {
+      cardRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [expanded]);
+
+  useEffect(() => {
+    if (!cropEditing) return undefined;
+    const done = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' || e.key === 'Enter') setCropEditing(false);
+    };
+    window.addEventListener('keydown', done);
+    return () => window.removeEventListener('keydown', done);
+  }, [cropEditing]);
+
+  // Clear file drop ring cleanly if OS drop finishes anywhere
+  useEffect(() => {
+    const clear = () => setFileDropOver(false);
+    window.addEventListener('drop', clear, true);
+    window.addEventListener('dragend', clear, true);
+    return () => {
+      window.removeEventListener('drop', clear, true);
+      window.removeEventListener('dragend', clear, true);
+    };
+  }, []);
+
+  const needsHighRes = cropEditing || expanded || (saved?.zoom ?? 1) > 1.35 || width >= 400;
   const url = asset ? (needsHighRes ? asset.reviewUrl || asset.thumbUrl : asset.thumbUrl || asset.reviewUrl) : undefined;
   const natural =
     asset && asset.width > 0 && asset.height > 0
       ? { w: asset.width, h: asset.height }
       : loadedDim;
 
-  useEffect(() => {
-    live.current = saved;
-  }, [saved]);
-  useEffect(() => {
-    if (!editing) return undefined;
-    const done = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' || e.key === 'Enter') setEditing(false);
-    };
-    window.addEventListener('keydown', done);
-    return () => window.removeEventListener('keydown', done);
-  }, [editing]);
-
-  // Scrolling zooms while framing; a non-passive listener so the page doesn't scroll too.
+  // Non-passive wheel zoom when cropping in plain-photo mode (CompositePageFrame handles its own wheel zoom)
   useEffect(() => {
     const el = frameRef.current;
-    if (!el || !editing) return undefined;
+    if (!el || !cropEditing || useComposite) return undefined;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       const c = live.current ?? NO_CROP;
@@ -527,31 +722,43 @@ function LayoutCardImpl({
   });
 
   if (!row) return null;
+
   const side = prop.id;
   const track = trackOf(row, side);
-  const rejects = rejectsOf(row, side);
-  const milestone = currentMilestone(row, side);
+  const outline = shotOutlineStatus(row, side);
+  const concerns = openConcerns(row);
   const { total: markupTotal, fixed: markupFixed, readyForRecheck } = qcMarkupProgress(row, side);
   const isLongshot = row.shotType === 'longshot';
+  const isQcOk = track.pipeline.qc && !track.qcReject;
+  const isQcReject = track.qcReject;
+  const isFinalOk = track.pipeline.approved && !track.officeReject && !track.qcReject;
   const myStaffName = identity?.role === 'staff' ? identity.name.trim() : '';
+  const sides = activeSides(row, properties);
 
-  const height = Math.round(width / ratio);
-  const place = (c: Crop | null) => (natural ? placement(c, width, height, natural.w, natural.h) : null);
+  const cardWidth = expanded ? Math.max(width, 355) : width;
+  const height = Math.round(cardWidth / ratio);
+  const place = (c: Crop | null) => (natural ? placement(c, cardWidth, height, natural.w, natural.h) : null);
 
   const paint = (c: Crop) => {
     const p = place(c);
     live.current = p ? p.shown : c;
-    if (imgRef.current && p) Object.assign(imgRef.current.style, { width: `${p.w}px`, height: `${p.h}px`, left: `${p.style.left}px`, top: `${p.style.top}px` });
+    if (imgRef.current && p) {
+      Object.assign(imgRef.current.style, {
+        width: `${p.w}px`,
+        height: `${p.h}px`,
+        left: `${p.style.left}px`,
+        top: `${p.style.top}px`,
+      });
+    }
   };
-  /** Save a framing. `typing` folds a run of wheel or slider steps into one undo. */
+
   const commit = (c: Crop, typing = false) => {
-    paint(c);
-    // Save what's shown — a crop pushed past an edge is stored where it stopped.
-    setField(rowId, trackPath(prop.id, 'crop'), live.current ?? c, { typing });
+    if (!useComposite) paint(c);
+    setField(rowId, trackPath(prop.id, 'crop'), (useComposite ? c : live.current) ?? c, { typing });
   };
 
   const onDown = (e: ReactPointerEvent) => {
-    if (!editing) return;
+    if (!cropEditing || useComposite) return;
     e.preventDefault();
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     drag.current = { x: e.clientX, y: e.clientY, start: place(live.current)?.shown ?? live.current ?? NO_CROP };
@@ -559,10 +766,13 @@ function LayoutCardImpl({
   const onMove = (e: ReactPointerEvent) => {
     const d = drag.current;
     if (!d) return;
-    // The photo follows the hand: dragging right brings its left side into view.
     const p = place(d.start);
     if (!p) return;
-    paint({ zoom: d.start.zoom, x: clamp(d.start.x - ((e.clientX - d.x) / p.w) * 100), y: clamp(d.start.y - ((e.clientY - d.y) / p.h) * 100) });
+    paint({
+      zoom: d.start.zoom,
+      x: clamp(d.start.x - ((e.clientX - d.x) / p.w) * 100),
+      y: clamp(d.start.y - ((e.clientY - d.y) / p.h) * 100),
+    });
   };
   const onUp = () => {
     if (!drag.current) return;
@@ -572,13 +782,41 @@ function LayoutCardImpl({
 
   const label = row.shotNum || row.elvisName || 'Untitled';
   const notes = row.notes.trim();
-  const toggleRole = () => setField(rowId, trackPath(prop.id, 'selectType'), kind === 'main' ? 'alt' : 'main');
   const canMoveLeft = siblingIndex > 0;
   const canMoveRight = siblingIndex < siblingIds.length - 1;
 
-  // Drag-and-drop reordering for Alts & Select/Alt role swapping within the same slot
-  const onDragStart = (e: ReactDragEvent<HTMLElement>) => {
-    if (editing) {
+  // Promote an Alt to Main Select (if there is an existing single Main Select in this slot, cleanly swap roles!)
+  const toggleRole = () => {
+    if (kind === 'alt' && slotMainIds.length === 1) {
+      setField(slotMainIds[0], trackPath(prop.id, 'selectType'), 'alt');
+      setField(rowId, trackPath(prop.id, 'selectType'), 'main');
+    } else {
+      setField(rowId, trackPath(prop.id, 'selectType'), kind === 'main' ? 'alt' : 'main');
+    }
+  };
+
+  const commitPosition = () => {
+    const trimmed = posDraft.trim();
+    if (trimmed !== track.position) {
+      setField(rowId, trackPath(side, 'position'), trimmed);
+    }
+  };
+
+  const handleCardClick = () => {
+    if (cropEditing) return;
+    useUiStore.getState().setFocusedShot({ rowId, side });
+    openRow(expanded ? null : rowId);
+  };
+
+  const handleOpenFullScreen = () => {
+    useUiStore.getState().setFocusedShot({ rowId, side });
+    useUiStore.getState().openFullScreen(rowId, side);
+  };
+
+  // Drag-and-drop card reordering (Alts & Select/Alt swap within the same slot).
+  // Only draggable from the image frame when NOT cropping and NOT expanded so editor text fields stay smooth.
+  const onFrameDragStart = (e: ReactDragEvent<HTMLElement>) => {
+    if (cropEditing || expanded) {
       e.preventDefault();
       return;
     }
@@ -596,6 +834,7 @@ function LayoutCardImpl({
     if (e.dataTransfer.types.includes('Files')) {
       e.preventDefault();
       e.stopPropagation();
+      if (!fileDropOver) setFileDropOver(true);
       return;
     }
     const d = activeLayoutDrag;
@@ -611,8 +850,11 @@ function LayoutCardImpl({
     setDragTarget(isAfter ? 'after' : 'before');
   };
 
-  const onDragLeave = () => {
-    if (dragTarget) setDragTarget(null);
+  const onDragLeave = (e: ReactDragEvent<HTMLElement>) => {
+    if (e.currentTarget === e.target || !e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      if (dragTarget) setDragTarget(null);
+      if (fileDropOver) setFileDropOver(false);
+    }
   };
 
   const onDrop = (e: ReactDragEvent<HTMLElement>) => {
@@ -620,6 +862,7 @@ function LayoutCardImpl({
       e.preventDefault();
       e.stopPropagation();
       setDragTarget(null);
+      setFileDropOver(false);
       void importInto(rowId, e.dataTransfer.files[0]);
       return;
     }
@@ -631,13 +874,11 @@ function LayoutCardImpl({
     if (!d || d.rowId === rowId || d.propId !== prop.id || d.position !== slotPosition) return;
 
     if (d.kind !== kind) {
-      // Swap Main Select <-> Alt roles between the dragged card and target card
       setField(d.rowId, trackPath(prop.id, 'selectType'), kind);
       setField(rowId, trackPath(prop.id, 'selectType'), d.kind);
       return;
     }
 
-    // Reorder within the same group (e.g. Alts in this slot)
     if (dropMode === 'before') {
       reorderRow(d.rowId, rowId);
     } else {
@@ -651,15 +892,12 @@ function LayoutCardImpl({
     activeLayoutDrag = null;
   };
 
-  const isQcOk = track.pipeline.qc && !track.qcReject;
-  const isQcReject = track.qcReject;
-
   const STAGE_CARD_SHORT: Record<PipelineStage, string> = {
     retouched: 'Ret',
     qc: 'QC',
     assembled: 'Asm',
     submitted: 'Sub',
-    approved: 'App',
+    approved: 'Final OK',
   };
 
   const renderStageBtn = (num: number, stage: PipelineStage) => {
@@ -685,27 +923,59 @@ function LayoutCardImpl({
 
   return (
     <figure
-      className={`layout-card layout-card-${kind} ${active ? 'layout-card-active' : ''} ${rejects.length ? (readyForRecheck ? 'layout-card-reqc' : 'layout-card-rejected') : ''} ${dragTarget ? `layout-card-drop-${dragTarget}` : ''}`}
-      style={{ width }}
-      draggable={!editing}
-      onDragStart={onDragStart}
+      ref={cardRef}
+      className={[
+        'layout-card',
+        `layout-card-${kind}`,
+        `lc-outline-${outline.id}`,
+        expanded ? 'layout-card-expanded' : '',
+        isFocused && !expanded ? 'layout-card-focused' : '',
+        fileDropOver ? 'layout-card-file-drop' : '',
+        dragTarget ? `layout-card-drop-${dragTarget}` : '',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+      style={{ width: cardWidth }}
+      onMouseEnter={() => {
+        onHoverChange(true);
+        if (!expanded) useUiStore.getState().setFocusedShot({ rowId, side });
+      }}
+      onMouseLeave={() => onHoverChange(false)}
       onDragOver={onDragOver}
       onDragLeave={onDragLeave}
       onDrop={onDrop}
       onDragEnd={onDragEnd}
     >
+      {/* Visual Frame with Bold Color Status Outline */}
       <div
         ref={frameRef}
-        className={`lc-frame ${editing ? 'lc-frame-editing' : ''}`}
-        style={{ height }}
+        className={`lc-frame lc-frame-outline-${outline.id} ${useComposite ? 'lc-frame-composite' : ''} ${cropEditing ? 'lc-frame-editing' : ''}`}
+        style={useComposite ? undefined : { height }}
+        draggable={!cropEditing && !expanded}
+        onDragStart={onFrameDragStart}
         onPointerDown={onDown}
         onPointerMove={onMove}
         onPointerUp={onUp}
         onPointerCancel={onUp}
-        onClick={() => !editing && openRow(rowId)}
-        title={editing ? 'Drag to move · scroll to zoom' : 'Click to inspect · drag card to reorder'}
+        onClick={handleCardClick}
+        title={
+          cropEditing
+            ? 'Drag to move · scroll to zoom'
+            : 'Click to edit in-place · Press Space for full screen · Drop photo to replace'
+        }
       >
-        {url ? (
+        {useComposite && slotBgAsset && slotBox ? (
+          <CompositePageFrame
+            bgAsset={slotBgAsset}
+            box={slotBox}
+            shotUrl={url}
+            shotAsset={asset}
+            crop={saved}
+            editing={cropEditing}
+            onCommitCrop={commit}
+            showBoxOutline={cropEditing || !url}
+          />
+        ) : url ? (
           <img
             ref={imgRef}
             src={url}
@@ -727,9 +997,12 @@ function LayoutCardImpl({
             }}
             title="Click to choose a photo or drop a JPEG directly onto this card"
           >
-            + Choose or drop photo
+            <ImagePlus size={18} strokeWidth={1.7} />
+            <span>Choose or drop photo</span>
           </button>
         )}
+
+        {/* Role pill (top-left) */}
         <span className={`lc-role-badge select-badge ${kind === 'main' ? 'select-badge-main' : 'select-badge-alt'}`}>
           {kind === 'main'
             ? siblingIds.length > 1
@@ -739,12 +1012,21 @@ function LayoutCardImpl({
               ? `ALT #${siblingIndex + 1}`
               : 'ALT'}
         </span>
-        {rejects.length > 0 && (
-          <span className={`tile-reject ${readyForRecheck ? 'tile-reject-reqc' : ''}`}>
-            {readyForRecheck ? 'Ready for Re-QC' : rejectLabel(rejects)}
+
+        {/* Unmistakable Status Outline Badge (top-right) */}
+        {outline.id !== 'none' && (
+          <span className={`lc-outline-badge lc-outline-badge-${outline.id}`}>
+            {outline.label}
           </span>
         )}
-        {!editing && (
+
+        {/* File Drop Hint Overlay */}
+        {fileDropOver && (
+          <div className="lc-drop-hint no-print">Drop to replace photo</div>
+        )}
+
+        {/* Clean Hover Actions (NO "+ Alt" here — "+ Add Alt" on the slot line is the sole way to add Alts!) */}
+        {!cropEditing && (
           <div className="lc-actions no-print" onClick={(e) => e.stopPropagation()}>
             {siblingIds.length > 1 && (
               <>
@@ -771,10 +1053,10 @@ function LayoutCardImpl({
             <button
               type="button"
               className="lc-action-btn"
-              onClick={() => duplicateAndPickPhoto(rowId, prop.id)}
-              title="Duplicate this slide's data as an Alt and choose a replacement photo"
+              onClick={handleOpenFullScreen}
+              title="Open full-screen review & edit (Space)"
             >
-              + Alt
+              <Maximize2 size={11} />
             </button>
             <button
               type="button"
@@ -782,210 +1064,410 @@ function LayoutCardImpl({
               onClick={toggleRole}
               title={kind === 'main' ? 'Move to Alt shots' : 'Promote to Main Select'}
             >
-              {kind === 'main' ? 'Make Alt' : 'Make Select'}
+              {kind === 'main' ? 'Make Alt' : 'Promote'}
             </button>
             {url && (
-              <button type="button" className="lc-action-btn" onClick={() => setEditing(true)} title="Frame this photo on its subject">
+              <button
+                type="button"
+                className="lc-action-btn"
+                onClick={() => setCropEditing(true)}
+                title={useComposite ? 'Crop & position this photo inside the page layout box' : 'Frame this photo on its subject'}
+              >
                 Crop
               </button>
             )}
           </div>
         )}
       </div>
-      {editing && (
-        <div className="lc-crop-tools no-print">
+
+      {/* Live Crop Slider Bar */}
+      {cropEditing && (
+        <div className="lc-crop-tools no-print" onClick={(e) => e.stopPropagation()}>
           <input
             type="range"
             min={1}
             max={MAX_CROP_ZOOM}
             step={0.05}
-            value={(live.current ?? saved)?.zoom ?? 1}
-            onChange={(e) => commit({ ...(live.current ?? NO_CROP), zoom: Number(e.target.value) }, true)}
+            value={(useComposite ? saved : live.current ?? saved)?.zoom ?? 1}
+            onChange={(e) => commit({ ...((useComposite ? saved : live.current) ?? NO_CROP), zoom: Number(e.target.value) }, true)}
             aria-label="Zoom"
           />
-          <button className="btn btn-sm btn-ghost" onClick={() => commit(NO_CROP)}>
+          <button type="button" className="btn btn-sm btn-ghost" onClick={() => commit(NO_CROP)}>
             Reset
           </button>
-          <button className="btn btn-sm btn-primary" onClick={() => setEditing(false)}>
+          <button type="button" className="btn btn-sm btn-primary" onClick={() => setCropEditing(false)}>
             Done
           </button>
         </div>
       )}
-      <figcaption className="lc-caption" onClick={() => openRow(rowId)}>
-        <div className="lc-caption-top">
-          <span className="lc-name">{label}</span>
-          {row.shotType !== 'unassigned' && (
-            <span className={`shot-type-tag shot-type-${row.shotType}`}>
-              {row.shotType === 'closeup' ? 'CU' : 'LS'}
-            </span>
-          )}
-          {siblingIds.length > 1 && (
-            <div className="lc-order-controls no-print" onClick={(e) => e.stopPropagation()}>
+
+      {/* Compact Summary Footer when collapsed */}
+      {!expanded ? (
+        <figcaption className="lc-caption lc-caption-compact" onClick={handleCardClick}>
+          <div className="lc-caption-top">
+            <span className="lc-name">{label}</span>
+            {row.shotType !== 'unassigned' && (
+              <span className={`shot-type-tag shot-type-${row.shotType}`}>
+                {row.shotType === 'closeup' ? 'CU' : 'LS'}
+              </span>
+            )}
+            <span className="spacer" />
+            {track.retoucher.trim() && (
+              <span className="lc-retoucher-chip" title={`Retoucher: ${track.retoucher}`}>
+                {track.retoucher}
+              </span>
+            )}
+            {concerns.length > 0 && (
+              <span className="lc-concern-chip" title={`${concerns.length} open executive concern(s)`}>
+                ! {concerns.length}
+              </span>
+            )}
+            {isQcReject && markupTotal > 0 && (
               <button
                 type="button"
-                className="lc-order-btn"
-                disabled={!canMoveLeft}
-                onClick={() => moveRowAmongSiblings(rowId, siblingIds, -1)}
-                title={`Move ${kind === 'alt' ? 'Alt' : 'Select'} left`}
+                className="lc-markup-chip no-print"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  useUiStore.getState().openQcMarkup(rowId, side);
+                }}
+                title="Open QC Markup Studio"
               >
-                ←
+                {markupFixed}/{markupTotal}
+              </button>
+            )}
+          </div>
+          {notes && <p className="lc-notes">{notes}</p>}
+          <div className="lc-compact-meta muted small">
+            <span>{sideStatusLabel(row, side)}</span>
+            <span className="lc-edit-cue no-print">Click to edit · Space</span>
+          </div>
+        </figcaption>
+      ) : (
+        /* In-Place Editor right on the card (NO Sidebar!) */
+        <div className="lc-inline-editor no-print" onClick={(e) => e.stopPropagation()}>
+          <div className="lc-inline-head">
+            <span className="lc-inline-title">Edit Shot</span>
+            <div className="lc-inline-head-actions">
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={handleOpenFullScreen}
+                title="Expand to full-screen studio (Space)"
+              >
+                <Maximize2 size={12} /> Full Screen
               </button>
               <button
                 type="button"
-                className="lc-order-btn"
-                disabled={!canMoveRight}
-                onClick={() => moveRowAmongSiblings(rowId, siblingIds, 1)}
-                title={`Move ${kind === 'alt' ? 'Alt' : 'Select'} right`}
+                className="icon-btn"
+                onClick={() => openRow(null)}
+                title="Close editor (Esc)"
               >
-                →
+                <X size={14} />
               </button>
             </div>
-          )}
-          <span
-            className="lc-status-pill"
-            style={{
-              color: milestone.color,
-              background: milestone.bg,
-              borderColor: milestone.border,
-            }}
-            title={sideStatusLabel(row, side)}
-          >
-            {milestone.shortLabel}
-          </span>
-        </div>
-        {notes && <p className="lc-notes">{notes}</p>}
+          </div>
 
-        {/* Interactive Production Controls directly on every Layout View card */}
-        <div className="lc-prod-deck no-print" onClick={(e) => e.stopPropagation()}>
-          <div className="lc-retoucher-row">
-            <span className="lc-retoucher-label">Retoucher</span>
-            {retouchers.length > 0 && (
-              <select
-                className="lc-retoucher-select"
-                value={retouchers.find((n) => n.toLowerCase() === track.retoucher.trim().toLowerCase()) ?? ''}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setField(rowId, trackPath(side, 'retoucher'), val === '__clear__' ? '' : val);
+          {/* Shot # & Slide/Spread # */}
+          <div className="lc-inline-grid-2">
+            <label className="lc-inline-field">
+              <span>Shot #</span>
+              <input
+                className="field field-sm"
+                value={row.shotNum}
+                onChange={(e) => setField(rowId, 'shotNum', e.target.value, { typing: true })}
+                placeholder="e.g. 02C1234"
+              />
+            </label>
+            <label className="lc-inline-field">
+              <span>{prop.positionLabel}</span>
+              <input
+                className="field field-sm"
+                list={`layout-positions-${prop.id}`}
+                value={posDraft}
+                onChange={(e) => setPosDraft(e.target.value)}
+                onBlur={commitPosition}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    commitPosition();
+                    (e.target as HTMLElement).blur();
+                  }
                 }}
-                title="Pick retoucher from production staff"
-              >
-                <option value="">{track.retoucher.trim() ? track.retoucher.trim() : 'Pick…'}</option>
-                {retouchers.map((name) => (
-                  <option key={name} value={name}>
-                    {name}
-                  </option>
+                placeholder="e.g. 1, Cover"
+              />
+              <datalist id={`layout-positions-${prop.id}`}>
+                {existingPositions.map((pos) => (
+                  <option key={pos} value={pos} />
                 ))}
-                {track.retoucher.trim() && <option value="__clear__">— Unassign —</option>}
-              </select>
-            )}
-            <input
-              className="lc-retoucher-input"
-              list="phototrack-retoucher-list"
-              value={track.retoucher}
-              onChange={(e) => setField(rowId, trackPath(side, 'retoucher'), e.target.value, { typing: true })}
-              onBlur={(e) => {
-                if (e.target.value.trim()) useTrackerStore.getState().registerStaffMember(e.target.value.trim());
-              }}
-              placeholder="Assign…"
-              title="Assigned retoucher"
+              </datalist>
+            </label>
+          </div>
+
+          {/* Retoucher & Shot Type */}
+          <div className="lc-inline-grid-2">
+            <div className="lc-inline-field">
+              <div className="lc-inline-field-head">
+                <span>Retoucher</span>
+                {myStaffName && track.retoucher.trim().toLowerCase() !== myStaffName.toLowerCase() && (
+                  <button
+                    type="button"
+                    className="link-btn small"
+                    onClick={() => setField(rowId, trackPath(side, 'retoucher'), myStaffName)}
+                  >
+                    Me
+                  </button>
+                )}
+              </div>
+              <div className="lc-retoucher-inline-combo">
+                {retouchers.length > 0 && (
+                  <select
+                    className="field field-sm field-select"
+                    value={retouchers.find((n) => n.toLowerCase() === track.retoucher.trim().toLowerCase()) ?? ''}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setField(rowId, trackPath(side, 'retoucher'), val === '__clear__' ? '' : val);
+                    }}
+                    title="Pick retoucher"
+                  >
+                    <option value="">{track.retoucher.trim() ? track.retoucher.trim() : 'Pick…'}</option>
+                    {retouchers.map((name) => (
+                      <option key={name} value={name}>
+                        {name}
+                      </option>
+                    ))}
+                    {track.retoucher.trim() && <option value="__clear__">— Clear —</option>}
+                  </select>
+                )}
+                <input
+                  className="field field-sm"
+                  list="phototrack-retoucher-list"
+                  value={track.retoucher}
+                  onChange={(e) => setField(rowId, trackPath(side, 'retoucher'), e.target.value, { typing: true })}
+                  onBlur={(e) => {
+                    if (e.target.value.trim()) useTrackerStore.getState().registerStaffMember(e.target.value.trim());
+                  }}
+                  placeholder="Name…"
+                />
+              </div>
+            </div>
+
+            <div className="lc-inline-field">
+              <span>Shot Type</span>
+              <div className="segmented segmented-sm">
+                {(['unassigned', 'closeup', 'longshot'] as ShotType[]).map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    className={row.shotType === t ? 'seg-active' : ''}
+                    onClick={() => setField(rowId, 'shotType', t)}
+                  >
+                    {t === 'unassigned' ? '—' : t === 'closeup' ? 'CU' : 'LS'}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Notes */}
+          <label className="lc-inline-field">
+            <span>Notes</span>
+            <textarea
+              className="field field-sm"
+              rows={2}
+              value={row.notes}
+              onChange={(e) => setField(rowId, 'notes', e.target.value, { typing: true })}
+              placeholder="Shot notes, description, retouch instructions…"
             />
-            {myStaffName && track.retoucher.trim().toLowerCase() !== myStaffName.toLowerCase() && (
+          </label>
+
+          {/* Primary Decision Buttons: QC OK, QC Reject, Final OK, Disapprove */}
+          <div className="lc-decision-grid">
+            <button
+              type="button"
+              className={`lc-dec-btn lc-dec-qc-ok ${isQcOk ? 'is-on' : ''}`}
+              onClick={() => setQcDecision(rowId, side, isQcOk ? 'clear' : 'ok')}
+            >
+              {isQcOk ? '✓ QC OK' : 'QC OK'}
+            </button>
+            <button
+              type="button"
+              className={`lc-dec-btn lc-dec-reject ${isQcReject ? 'is-on' : ''}`}
+              onClick={() => setQcDecision(rowId, side, isQcReject ? 'clear' : 'reject')}
+            >
+              {isQcReject ? '✕ QC Reject' : 'QC Reject'}
+            </button>
+            {!isLongshot && (
               <button
                 type="button"
-                className="lc-assign-me-btn"
-                onClick={() => setField(rowId, trackPath(side, 'retoucher'), myStaffName)}
-                title={`Assign to ${myStaffName}`}
+                className={`lc-dec-btn lc-dec-final-ok ${isFinalOk ? 'is-on' : ''}`}
+                onClick={() => toggleStage(rowId, side, 'approved')}
               >
-                Me
+                {isFinalOk ? '✓ Final OK' : 'Final OK'}
               </button>
             )}
             <button
               type="button"
-              className="lc-notify-exec-btn"
-              onClick={() =>
-                useUiStore
-                  .getState()
-                  .openNotifyExec(
-                    rowId,
-                    side,
-                    isQcReject || readyForRecheck ? 'fix-ready' : 'shot-ready',
-                  )
-              }
-              title="Send a popup notification to the Executive console that this shot or fix is ready for review"
+              className={`lc-dec-btn lc-dec-reject ${track.officeReject ? 'is-on' : ''}`}
+              onClick={() => setField(rowId, trackPath(side, 'officeReject'), !track.officeReject)}
             >
-              🔔 Notify
+              {track.officeReject ? '✕ Disapproved' : 'Disapprove'}
             </button>
           </div>
 
+          {/* Supporting Pipeline Steps */}
           <div className="lc-step-bar">
             {renderStageBtn(1, 'retouched')}
-            <button
-              type="button"
-              className={`lc-step-btn lc-step-qc ${isQcOk ? 'lc-step-done' : ''}`}
-              onClick={() => setQcDecision(rowId, side, isQcOk ? 'clear' : 'ok')}
-              title="Mark QC OK (Step 2)"
-            >
-              <span className="lc-step-num">2</span>
-              <span>QC OK</span>
-            </button>
-            <button
-              type="button"
-              className={`lc-step-btn lc-step-reject ${isQcReject ? 'lc-step-reject-on' : ''}`}
-              onClick={() => setQcDecision(rowId, side, isQcReject ? 'clear' : 'reject')}
-              title="Mark QC Reject"
-            >
-              <span>QC Rej</span>
-            </button>
             {!isLongshot ? (
               <>
                 {renderStageBtn(3, 'assembled')}
                 {renderStageBtn(4, 'submitted')}
-                {renderStageBtn(5, 'approved')}
               </>
             ) : (
-              <span className="lc-ls-exempt" title="Longshot — Assembly, Submission & Approval do not apply">
-                LS 3–5 N/A
-              </span>
+              <span className="lc-ls-exempt">Longshot — steps 3–5 N/A</span>
+            )}
+          </div>
+
+          {/* QC Reject Inline Controls */}
+          {isQcReject && (
+            <div className={`lc-qc-bar lc-qc-bar-expanded ${readyForRecheck ? 'lc-qc-bar-ready' : ''}`}>
+              <div className="lc-qc-bar-top">
+                <span className="lc-qc-status">
+                  {readyForRecheck
+                    ? `✓ READY FOR RE-QC${markupTotal > 0 ? ` (${markupFixed}/${markupTotal})` : ''}`
+                    : `QC REJECT${markupTotal > 0 ? ` · ${markupFixed}/${markupTotal} fixed` : ''}`}
+                </span>
+                <div className="lc-qc-actions">
+                  <button
+                    type="button"
+                    className="lc-qc-btn"
+                    onClick={() => useUiStore.getState().openQcMarkup(rowId, side)}
+                  >
+                    <PenTool size={10} /> Markup{markupTotal > 0 ? ` (${markupTotal})` : ''}
+                  </button>
+                  <button
+                    type="button"
+                    className={`lc-qc-btn ${readyForRecheck ? 'lc-qc-btn-ready-on' : ''}`}
+                    onClick={() => setQcReadyForRecheck(rowId, side, !readyForRecheck)}
+                  >
+                    {readyForRecheck ? '✓ Ready' : 'Mark Ready'}
+                  </button>
+                </div>
+              </div>
+              <input
+                className="field field-sm lc-qc-note-input"
+                value={track.qcRejectNotes}
+                onChange={(e) => setField(rowId, trackPath(side, 'qcRejectNotes'), e.target.value, { typing: true })}
+                placeholder="QC reject notes…"
+              />
+            </div>
+          )}
+
+          {/* Disapprove / Office Reject Notes */}
+          {track.officeReject && (
+            <div className="lc-qc-bar lc-qc-bar-expanded">
+              <span className="lc-qc-status">DISAPPROVED / OFFICE REJECT</span>
+              <input
+                className="field field-sm lc-qc-note-input"
+                value={track.officeRejectNotes}
+                onChange={(e) => setField(rowId, trackPath(side, 'officeRejectNotes'), e.target.value, { typing: true })}
+                placeholder="Reason for disapproval…"
+              />
+            </div>
+          )}
+
+          {/* Runs In Properties */}
+          {properties.length > 1 && (
+            <div className="lc-inline-runs">
+              <span className="muted small">Runs in:</span>
+              {properties.map((p) => {
+                const on = sides.includes(p.id);
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className={`prop-toggle lc-mini-prop ${on ? 'prop-toggle-on' : ''}`}
+                    style={propertyStyle(p.color) as CSSProperties}
+                    aria-pressed={on}
+                    onClick={() => setField(rowId, trackPath(p.id, 'on'), !on)}
+                  >
+                    {on ? '✓ ' : ''}
+                    {p.short}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Optional Elvis Link Drawer */}
+          {showElvisInline && (
+            <div className="lc-inline-elvis">
+              <ElvisLink row={row} />
+            </div>
+          )}
+
+          {/* Footer Action Row */}
+          <div className="lc-inline-foot">
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              onClick={() => replacePhotoRef.current?.click()}
+              title="Choose or replace this shot's photo"
+            >
+              <ImagePlus size={12} /> Photo
+            </button>
+            {url && (
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={() => setCropEditing((v) => !v)}
+                title="Crop / reframe photo"
+              >
+                <CropIcon size={12} /> Crop
+              </button>
             )}
             <button
               type="button"
-              className={`lc-step-btn lc-step-reject ${track.officeReject ? 'lc-step-reject-on' : ''}`}
-              onClick={() => setField(rowId, trackPath(side, 'officeReject'), !track.officeReject)}
-              title="Toggle Office Reject"
+              className="btn btn-sm btn-ghost"
+              onClick={() =>
+                useUiStore
+                  .getState()
+                  .openNotifyExec(rowId, side, isQcReject || readyForRecheck ? 'fix-ready' : 'shot-ready')
+              }
+              title="Notify Executive console"
             >
-              <span>Off Rej</span>
+              <Bell size={12} /> Notify
             </button>
+            <button
+              type="button"
+              className={`btn btn-sm btn-ghost ${row.elvisAssetId ? 'lc-elvis-linked-btn' : ''}`}
+              onClick={() => setShowElvisInline((v) => !v)}
+              title="Link or inspect WoodWing Elvis asset"
+            >
+              {row.elvisAssetId ? 'Elvis ✓' : 'Elvis'}
+            </button>
+            <span className="spacer" />
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost lc-delete-btn"
+              onClick={() => {
+                if (confirm('Delete this shot? Undo with ⌘Z.')) deleteRows([rowId]);
+              }}
+              title="Delete shot"
+            >
+              <Trash2 size={12} />
+            </button>
+            <input
+              ref={replacePhotoRef}
+              type="file"
+              accept="image/*"
+              hidden
+              onChange={(e) => {
+                void importInto(rowId, e.target.files?.[0]);
+                e.target.value = '';
+              }}
+            />
           </div>
-
-          {isQcReject && (
-            <div className={`lc-qc-bar ${readyForRecheck ? 'lc-qc-bar-ready' : ''}`}>
-              <span className="lc-qc-status">
-                {readyForRecheck
-                  ? `✓ READY FOR RE-QC (${markupFixed}/${markupTotal})`
-                  : `QC REJECT${markupTotal > 0 ? ` · ${markupFixed}/${markupTotal} fixed` : ''}`}
-              </span>
-              <div className="lc-qc-actions">
-                <button
-                  type="button"
-                  className="lc-qc-btn"
-                  onClick={() => useUiStore.getState().openQcMarkup(rowId, side)}
-                  title="Open numbered QC Markup Studio"
-                >
-                  Markup{markupTotal > 0 ? ` (${markupTotal})` : ''}
-                </button>
-                <button
-                  type="button"
-                  className={`lc-qc-btn ${readyForRecheck ? 'lc-qc-btn-ready-on' : ''}`}
-                  onClick={() => setQcReadyForRecheck(rowId, side, !readyForRecheck)}
-                  title="Mark fixes complete & ready for Re-QC"
-                >
-                  {readyForRecheck ? '✓ Ready' : 'Mark Ready'}
-                </button>
-              </div>
-            </div>
-          )}
         </div>
-      </figcaption>
+      )}
     </figure>
   );
 }
@@ -993,4 +1475,3 @@ function LayoutCardImpl({
 const clamp = (n: number) => Math.min(100, Math.max(0, n));
 
 const LayoutCard = memo(LayoutCardImpl);
-

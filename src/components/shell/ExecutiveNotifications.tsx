@@ -176,12 +176,17 @@ export function ExecutiveNotificationsHost() {
 
   const activePopup = popupItems[activeIndex] ?? popupItems[0] ?? null;
 
-  const handleInspect = (n: ReviewNotification, targetView?: 'shots' | 'layout' | 'sheet') => {
+  const handleInspect = (n: ReviewNotification, targetView?: 'layout' | 'sheet') => {
+    const ui = useUiStore.getState();
+    ui.setActivePropertyId(n.side);
+    ui.setFocusedShot({ rowId: n.rowId, side: n.side });
     if (targetView) {
       setFilters({ property: n.side });
       setView(targetView);
+      openRow(n.rowId);
+    } else {
+      ui.openFullScreen(n.rowId, n.side);
     }
-    openRow(n.rowId);
     setSnoozedMap((m) => ({ ...m, [n.id]: n.at }));
     setDrawerOpen(false);
   };
@@ -429,7 +434,7 @@ function NotificationCardBody({
   properties: ReturnType<typeof useProperties>;
   now: number;
   isExec: boolean;
-  onInspect: (view?: 'shots' | 'layout' | 'sheet') => void;
+  onInspect: (view?: 'layout' | 'sheet') => void;
   onOpenMarkup: () => void;
   onApprove: () => void;
   onAcknowledge: () => void;

@@ -8,22 +8,21 @@ const GROUPS: Array<{ title: string; items: Array<[string[], string]> }> = [
   {
     title: 'Workspaces',
     items: [
-      [[MOD, '1'], 'Overview (executive dashboard)'],
-      [[MOD, '2'], 'Shots (contact sheet)'],
-      [[MOD, '3'], 'Layout (Magazine & Press Release)'],
-      [[MOD, '4'], 'Sheet (production tracker)'],
-      [[MOD, '5'], 'Analytics (QC insights)'],
+      [[MOD, '1'], 'Layout (main workspace — Magazine & Press Release)'],
+      [[MOD, '2'], 'Overview (executive dashboard)'],
+      [[MOD, '3'], 'Sheet (production tracker — Admin only)'],
+      [[MOD, '4'], 'Analytics (QC insights — Admin only)'],
       [['?'], 'Show or hide this reference'],
     ],
   },
   {
     title: 'Tracking & review',
     items: [
-      [['N'], 'Add new shot (in Shots / Layout / Sheet)'],
-      [['Space'], 'Open Side-by-Side Cull & Compare'],
-      [['1–5'], 'Toggle stages on first property (shot open)'],
-      [['⇧', '1–5'], 'Toggle stages on second property'],
-      [['Esc'], 'Close shot panel or clear selection'],
+      [['Space'], 'Open full-screen shot review & inline editor'],
+      [['←', '→'], 'Step between shots in full-screen view'],
+      [['N'], 'Add new shot to active property'],
+      [['1–5'], 'Toggle stages on focused shot'],
+      [['Esc'], 'Close inline editor or modal'],
     ],
   },
   {

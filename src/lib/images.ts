@@ -44,8 +44,25 @@ function loadImageEl(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const image = new Image();
     image.decoding = 'async';
-    image.onload = () => resolve(image);
-    image.onerror = () => reject(new Error('Could not decode the image'));
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      releaseImage(image);
+      reject(new Error('Timed out decoding image'));
+    }, 15_000);
+    image.onload = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(image);
+    };
+    image.onerror = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new Error('Could not decode the image'));
+    };
     image.src = src;
   });
 }
@@ -238,6 +255,9 @@ export function extractShotNumber(fileName: string): string {
   const cameraPattern = /([0-9]{2}[A-Z][0-9]{4}|[A-Z0-9]+_[0-9]{4}|img_?[0-9]{4}|[0-9]{4})$/i;
   const match = stem.match(cameraPattern);
   if (match) return match[0].toUpperCase();
+  // Also catch camera shot codes followed by suffixes like "_stage", "_alt", "_retouched", "_v2".
+  const embedded = stem.match(/(?:^|[^A-Z0-9])([0-9]{2}[A-Z][0-9]{4}|(?:IMG|DSC|DSCF|R5|A7|Z9)_?[0-9]{4})(?=$|[^A-Z0-9])/i);
+  if (embedded) return embedded[1].toUpperCase();
   const parts = stem.split('_');
   return parts[parts.length - 1].toUpperCase();
 }
