@@ -11,6 +11,7 @@ import { useTrackerStore } from '@/state/useTrackerStore';
 import { isSideComplete } from '@/state/selectors';
 import {
   MAX_CROP_ZOOM,
+  effectiveImageHash,
   slotTemplateKey,
   trackOf,
   type AssetMeta,
@@ -352,9 +353,8 @@ export function SlotPagePreview({
   const template = useTrackerStore((s) => (key ? s.doc.slotTemplates?.[key] : undefined));
   const bgAsset = useTrackerStore((s) => (template?.imageHash ? s.doc.assets[template.imageHash] : undefined));
   const previewRow = useTrackerStore((s) => (previewRowId ? s.doc.rows[previewRowId] : undefined));
-  const previewAsset = useTrackerStore((s) =>
-    previewRow?.imageHash ? s.doc.assets[previewRow.imageHash] : undefined,
-  );
+  const previewHash = previewRow ? effectiveImageHash(previewRow, prop.id) : null;
+  const previewAsset = useTrackerStore((s) => (previewHash ? s.doc.assets[previewHash] : undefined));
   const setSlotTemplate = useTrackerStore((s) => s.setSlotTemplate);
 
   const fileRef = useRef<HTMLInputElement>(null);

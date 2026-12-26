@@ -146,6 +146,7 @@ export function ImportPhotosModal() {
   useEffect(() => {
     if (!pending) return undefined;
     const onKey = (e: KeyboardEvent) => {
+      if (useUiStore.getState().propertiesOpen) return;
       if (e.key === 'Escape' && !submitting) {
         e.preventDefault();
         closePrompt();
@@ -239,6 +240,14 @@ export function ImportPhotosModal() {
                       </button>
                     );
                   })}
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost layout-add-prop-btn"
+                    onClick={() => useUiStore.getState().openProperties()}
+                    title="Add a new property (e.g. Photo Drill, another Magazine)"
+                  >
+                    + Property…
+                  </button>
                 </div>
               </div>
 

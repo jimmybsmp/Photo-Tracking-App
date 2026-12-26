@@ -3,10 +3,12 @@ import {
   isNewerStamp,
   pruneUnusedAssets,
   touchRowField,
+  trackPath,
   type AssetMeta,
   type FieldStamp,
   type RowFieldPath,
   type ShotRow,
+  type Side,
   type TrackerDocument,
 } from '@/state/schema';
 import type { ElvisHit } from './types';
@@ -144,19 +146,32 @@ export function highResPreviewCandidates(hit: ElvisHit): PreviewCandidate[] {
   return out;
 }
 
-/** Every linked asset id in the project, once each. */
+/** Every linked asset id in the project (both shared row links and per-property overrides), once each. */
 export function linkedAssetIds(doc: TrackerDocument): string[] {
   const ids = new Set<string>();
   for (const id of doc.rowIds) {
-    const assetId = doc.rows[id]?.elvisAssetId;
-    if (assetId) ids.add(assetId);
+    const row = doc.rows[id];
+    if (!row) continue;
+    if (row.elvisAssetId) ids.add(row.elvisAssetId);
+    for (const side in row.tracks) {
+      const aid = row.tracks[side]?.elvisAssetId;
+      if (aid) ids.add(aid);
+    }
   }
   return [...ids];
 }
 
-/** Rows linked to one asset — normally one; a shot duplicated for both properties can share. */
+/** Rows linked to one asset (either shared or via any property track override). */
 export function rowsLinkedTo(doc: TrackerDocument, assetId: string): string[] {
-  return doc.rowIds.filter((id) => doc.rows[id]?.elvisAssetId === assetId);
+  return doc.rowIds.filter((id) => {
+    const row = doc.rows[id];
+    if (!row) return false;
+    if (row.elvisAssetId === assetId) return true;
+    for (const side in row.tracks) {
+      if (row.tracks[side]?.elvisAssetId === assetId) return true;
+    }
+    return false;
+  });
 }
 
 /** The row already linked to this asset, other than `exceptRowId` — linking it twice is almost always a mistake. */
@@ -172,8 +187,8 @@ function touchAll(row: ShotRow, values: Array<[RowFieldPath, string | null]>, st
 }
 
 /**
- * Link a shot to an asset — a person's edit, stamped with their name. With a
- * preview already fetched, the shot's picture becomes that preview at once.
+ * Link a shot (or a specific property track on that shot when `side` is passed) to an Elvis asset.
+ * With a preview already fetched, the shot/property picture becomes that preview at once.
  */
 export function linkRow(
   doc: TrackerDocument,
@@ -181,49 +196,66 @@ export function linkRow(
   facts: AssetFacts,
   stamp: FieldStamp,
   preview?: { asset: AssetMeta; version: string },
+  side?: Side | null,
 ): TrackerDocument {
   const row = doc.rows[rowId];
   if (!row) return doc;
+  const assetIdPath: RowFieldPath = side ? trackPath(side, 'elvisAssetId') : 'elvisAssetId';
+  const namePath: RowFieldPath = side ? trackPath(side, 'elvisName') : 'elvisName';
+  const folderPath: RowFieldPath = side ? trackPath(side, 'elvisPath') : 'elvisPath';
+  const imagePath: RowFieldPath = side ? trackPath(side, 'imageHash') : 'imageHash';
+
   let next = touchAll(
     row,
     [
-      ['elvisAssetId', facts.assetId],
-      ['elvisName', facts.name],
-      ['elvisPath', facts.folder],
+      [assetIdPath, facts.assetId],
+      [namePath, facts.name],
+      [folderPath, facts.folder],
     ],
     stamp,
   );
   let assets = doc.assets;
   let elvisPreviews = doc.elvisPreviews;
   if (preview) {
-    next = touchRowField(next, 'imageHash', preview.asset.hash, stamp);
+    next = touchRowField(next, imagePath, preview.asset.hash, stamp);
     if (!assets[preview.asset.hash]) assets = { ...assets, [preview.asset.hash]: preview.asset };
     elvisPreviews = { ...elvisPreviews, [facts.assetId]: { version: preview.version, hash: preview.asset.hash } };
   }
   return pruneUnusedAssets({ ...doc, rows: { ...doc.rows, [rowId]: next }, assets, elvisPreviews });
 }
 
-/** Unlink a shot. Its current picture stays — nothing is discarded. */
-export function unlinkRow(doc: TrackerDocument, rowId: string, stamp: FieldStamp): TrackerDocument {
+/** Unlink a shot (or a specific property track when `side` is passed) from Elvis. Its current picture stays. */
+export function unlinkRow(
+  doc: TrackerDocument,
+  rowId: string,
+  stamp: FieldStamp,
+  side?: Side | null,
+): TrackerDocument {
   const row = doc.rows[rowId];
-  if (!row?.elvisAssetId) return doc;
-  const assetId = row.elvisAssetId;
+  if (!row) return doc;
+  const assetId = side ? row.tracks[side]?.elvisAssetId : row.elvisAssetId;
+  if (!assetId) return doc;
+  const assetIdPath: RowFieldPath = side ? trackPath(side, 'elvisAssetId') : 'elvisAssetId';
+  const namePath: RowFieldPath = side ? trackPath(side, 'elvisName') : 'elvisName';
+  const folderPath: RowFieldPath = side ? trackPath(side, 'elvisPath') : 'elvisPath';
+
   const next = touchAll(
     row,
     [
-      ['elvisAssetId', ''],
-      ['elvisName', ''],
-      ['elvisPath', ''],
+      [assetIdPath, ''],
+      [namePath, ''],
+      [folderPath, ''],
     ],
     stamp,
   );
   const rows = { ...doc.rows, [rowId]: next };
+  const nextDoc = { ...doc, rows };
   let elvisPreviews = doc.elvisPreviews;
-  if (!doc.rowIds.some((id) => rows[id]?.elvisAssetId === assetId)) {
+  if (rowsLinkedTo(nextDoc, assetId).length === 0) {
     elvisPreviews = { ...elvisPreviews };
     delete elvisPreviews[assetId];
   }
-  return { ...doc, rows, elvisPreviews };
+  return { ...nextDoc, elvisPreviews };
 }
 
 export interface PreviewFetch {
@@ -233,19 +265,31 @@ export interface PreviewFetch {
   name: string;
 }
 
-/** Map each linked assetId to the rowIds linked to it in a single pass. */
-function buildAssetRowMap(doc: TrackerDocument): Map<string, string[]> {
-  const map = new Map<string, string[]>();
-  for (let i = 0; i < doc.rowIds.length; i++) {
-    const id = doc.rowIds[i];
-    const assetId = doc.rows[id]?.elvisAssetId;
-    if (!assetId) continue;
+interface LinkedTarget {
+  rowId: string;
+  side: Side | null;
+}
+
+/** Map each linked assetId to every (rowId, side | null) target linked to it in a single pass. */
+function buildAssetRowMap(doc: TrackerDocument): Map<string, LinkedTarget[]> {
+  const map = new Map<string, LinkedTarget[]>();
+  const add = (assetId: string, target: LinkedTarget) => {
     let list = map.get(assetId);
     if (!list) {
       list = [];
       map.set(assetId, list);
     }
-    list.push(id);
+    list.push(target);
+  };
+  for (let i = 0; i < doc.rowIds.length; i++) {
+    const id = doc.rowIds[i];
+    const row = doc.rows[id];
+    if (!row) continue;
+    if (row.elvisAssetId) add(row.elvisAssetId, { rowId: id, side: null });
+    for (const side in row.tracks) {
+      const aid = row.tracks[side]?.elvisAssetId;
+      if (aid) add(aid, { rowId: id, side });
+    }
   }
   return map;
 }
@@ -278,9 +322,8 @@ export interface FetchedPreview {
 const elvisStamp = (hit: ElvisHit): FieldStamp => ({ t: assetModifiedAt(hit), d: 'elvis', u: 'Elvis' });
 
 /**
- * Put fetched previews on their shots, and keep each linked shot's file name
- * and folder current if the asset was renamed or moved in Elvis. Returns the
- * same document when nothing changed.
+ * Put fetched previews on their shots (both shared links and per-property overrides),
+ * and keep each linked asset's file name and folder current if renamed or moved in Elvis.
  */
 export function applyPreviews(doc: TrackerDocument, hits: ElvisHit[], fetched: FetchedPreview[]): TrackerDocument {
   const byAsset = buildAssetRowMap(doc);
@@ -294,29 +337,36 @@ export function applyPreviews(doc: TrackerDocument, hits: ElvisHit[], fetched: F
   const current = (id: string) => (rows ?? doc.rows)[id];
 
   for (const hit of hits) {
-    const linkedIds = byAsset.get(hit.id);
-    if (!linkedIds) continue;
+    const targets = byAsset.get(hit.id);
+    if (!targets) continue;
     const facts = factsOf(hit);
     const stamp = elvisStamp(hit);
-    for (const id of linkedIds) {
+    for (const { rowId: id, side } of targets) {
       let row = current(id);
+      const namePath: RowFieldPath = side ? trackPath(side, 'elvisName') : 'elvisName';
+      const folderPath: RowFieldPath = side ? trackPath(side, 'elvisPath') : 'elvisPath';
       for (const [path, value] of [
-        ['elvisName', facts.name],
-        ['elvisPath', facts.folder],
+        [namePath, facts.name],
+        [folderPath, facts.folder],
       ] as Array<[RowFieldPath, string]>) {
-        if (getRowField(row, path) !== value && isNewerStamp(stamp, row.fieldTimes[path])) row = touchRowField(row, path, value, stamp);
+        if (getRowField(row, path) !== value && isNewerStamp(stamp, row.fieldTimes[path])) {
+          row = touchRowField(row, path, value, stamp);
+        }
       }
       if (row !== current(id)) write(id, row);
     }
   }
 
   for (const preview of fetched) {
-    const linkedIds = byAsset.get(preview.assetId);
-    if (!linkedIds) continue;
+    const targets = byAsset.get(preview.assetId);
+    if (!targets) continue;
     const stamp: FieldStamp = { t: Date.now(), d: 'elvis', u: 'Elvis' };
-    for (const id of linkedIds) {
+    for (const { rowId: id, side } of targets) {
       const row = current(id);
-      if (row.imageHash !== preview.asset.hash) write(id, touchRowField(row, 'imageHash', preview.asset.hash, stamp));
+      const imgPath: RowFieldPath = side ? trackPath(side, 'imageHash') : 'imageHash';
+      if (getRowField(row, imgPath) !== preview.asset.hash) {
+        write(id, touchRowField(row, imgPath, preview.asset.hash, stamp));
+      }
     }
     if (!assets[preview.asset.hash]) assets = { ...assets, [preview.asset.hash]: preview.asset };
     elvisPreviews = { ...elvisPreviews, [preview.assetId]: { version: preview.version, hash: preview.asset.hash } };

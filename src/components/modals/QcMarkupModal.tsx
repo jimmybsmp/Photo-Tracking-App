@@ -15,6 +15,7 @@ import { toast } from '@/lib/toast';
 import { propertyStyle } from '@/state/properties';
 import { qcMarkupProgress } from '@/state/selectors';
 import {
+  effectiveImageHash,
   trackOf,
   trackPath,
   type QcMarkupItem,
@@ -126,8 +127,13 @@ export function QcMarkupModal() {
   const openQcMarkup = useUiStore((s) => s.openQcMarkup);
 
   const row = useTrackerStore((s) => (target ? s.doc.rows[target.rowId] : undefined));
+  const properties = useProperties();
+  const side: Side = target?.side ?? properties[0]?.id ?? 'mag';
+  const prop = properties.find((p) => p.id === side) ?? properties[0];
+  const track = row ? trackOf(row, side) : null;
+  const effectiveHash = row ? effectiveImageHash(row, side) : null;
   const localAsset = useTrackerStore((s) =>
-    row?.imageHash ? s.doc.assets[row.imageHash] : undefined,
+    effectiveHash ? s.doc.assets[effectiveHash] : undefined,
   );
   const setField = useTrackerStore((s) => s.setField);
   const setQcDecision = useTrackerStore((s) => s.setQcDecision);
@@ -142,11 +148,6 @@ export function QcMarkupModal() {
   const setQcReadyForRecheck = useTrackerStore((s) => s.setQcReadyForRecheck);
   const assignQcRejectRef = useTrackerStore((s) => s.assignQcRejectRef);
 
-  const properties = useProperties();
-
-  const side: Side = target?.side ?? properties[0]?.id ?? 'mag';
-  const prop = properties.find((p) => p.id === side) ?? properties[0];
-  const track = row ? trackOf(row, side) : null;
   const refAsset = useTrackerStore((s) =>
     track?.qcRejectRefHash ? s.doc.assets[track.qcRejectRefHash] : undefined,
   );
@@ -200,7 +201,7 @@ export function QcMarkupModal() {
       setLoadingHighRes(true);
       setHighResError(null);
       try {
-        const res = await fetchHighResElvisPreview(row.id);
+        const res = await fetchHighResElvisPreview(row.id, side);
         if (res.ok && res.url) {
           revokeCurrentBlob();
           if (res.revokeOnClose) {
@@ -235,7 +236,7 @@ export function QcMarkupModal() {
         setLoadingHighRes(false);
       }
     },
-    [row, revokeCurrentBlob],
+    [row, side, revokeCurrentBlob],
   );
 
   useEffect(() => {
@@ -250,7 +251,7 @@ export function QcMarkupModal() {
     return () => {
       revokeCurrentBlob();
     };
-  }, [target?.rowId]);
+  }, [target?.rowId, target?.side]);
 
   // Select first item by default when opening
   useEffect(() => {

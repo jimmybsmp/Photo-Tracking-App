@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { useTrackerStore } from '@/state/useTrackerStore';
 import { useUiStore } from '@/state/ui';
 import { propertyStyle } from '@/state/properties';
-import { trackOf, type ReviewNotification, type ReviewNotificationKind } from '@/state/schema';
+import { effectiveImageHash, trackOf, type ReviewNotification, type ReviewNotificationKind } from '@/state/schema';
 import { timeAgo } from '@/lib/format';
 import { toast } from '@/lib/toast';
 import { useIdentity, useNow, useProperties } from '@/components/ui/hooks';
@@ -443,7 +443,8 @@ function NotificationCardBody({
   if (!row) return null;
   const prop = properties.find((p) => p.id === notif.side) ?? properties[0];
   const track = trackOf(row, notif.side);
-  const asset = row.imageHash ? doc.assets[row.imageHash] : undefined;
+  const imgHash = effectiveImageHash(row, notif.side);
+  const asset = imgHash ? doc.assets[imgHash] : undefined;
   const thumbUrl = asset?.thumbUrl || asset?.reviewUrl;
   const meta = KIND_META[notif.kind] ?? KIND_META['shot-ready'];
   const hasMarkup = track.qcMarkupItems.length > 0 || track.qcReject;

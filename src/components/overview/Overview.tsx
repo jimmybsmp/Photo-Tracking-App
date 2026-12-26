@@ -10,7 +10,7 @@ import {
   type AttentionItem,
   type SideStats,
 } from '@/state/selectors';
-import { PIPELINE_STAGES, STAGE_LABELS, type PipelineStage, type PropertyDef, type TrackerDocument } from '@/state/schema';
+import { PIPELINE_STAGES, STAGE_LABELS, effectiveImageHash, type PipelineStage, type PropertyDef, type TrackerDocument } from '@/state/schema';
 import { propertyStyle } from '@/state/properties';
 import { useUiStore } from '@/state/ui';
 import { useSyncStore } from '@/lib/elvis/autoSync';
@@ -131,7 +131,7 @@ export function Overview({
               const prop = properties.find((p) => p.id === n.side);
               return (
                 <div key={n.id} className="overview-exec-alert-item" onClick={() => jumpToShot(n.rowId, n.side)}>
-                  <Thumb doc={doc} hash={row?.imageHash ?? null} />
+                  <Thumb doc={doc} hash={row ? effectiveImageHash(row, n.side) : null} />
                   <div className="overview-exec-alert-body">
                     <div className="overview-exec-alert-top">
                       <strong>{row?.shotNum || row?.elvisName || 'Shot'}</strong>
@@ -417,7 +417,7 @@ function AttentionRow({ item, doc, onOpen }: { item: AttentionItem; doc: Tracker
   const row = doc.rows[item.rowId];
   return (
     <li className={`attention attention-${item.kind}`} onClick={onOpen}>
-      <Thumb doc={doc} hash={row?.imageHash ?? null} />
+      <Thumb doc={doc} hash={row ? effectiveImageHash(row, item.side) : null} />
       <div className="attention-body">
         <span className="attention-shot">
           {row?.shotNum || row?.elvisName || 'Shot'}

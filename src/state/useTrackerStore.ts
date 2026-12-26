@@ -121,7 +121,10 @@ interface TrackerStore extends UiState {
   moveRowAmongSiblings: (rowId: string, siblingIds: string[], delta: -1 | 1) => void;
   /** Ensure a production staff member's name is in the shared project staffRoster. */
   registerStaffMember: (name: string) => void;
-  assignImage: (rowId: string, asset: AssetMeta) => void;
+  /** Attach/replace the shared shot image, or a property-specific retouched override when `side` is passed. */
+  assignImage: (rowId: string, asset: AssetMeta, side?: Side | null) => void;
+  /** Clear a property-specific image override so that property falls back to the shot's shared image. */
+  clearTrackImage: (rowId: string, side: Side) => void;
   /** Attach or remove a QC reject reference JPEG on a specific property track. */
   assignQcRejectRef: (rowId: string, side: Side, asset: AssetMeta | null) => void;
 
@@ -714,19 +717,47 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         return { doc: { ...s.doc, staffRoster }, revision: s.revision + 1 };
       }),
 
-    assignImage: (rowId, asset) => {
+    assignImage: (rowId, asset, side) => {
       const stamp = stampNow();
       set((s) => {
         const row = s.doc.rows[rowId];
         if (!row) return s;
         const assets = s.doc.assets[asset.hash] ? s.doc.assets : { ...s.doc.assets, [asset.hash]: asset };
-        let next = touchRowField(row, 'imageHash', asset.hash, stamp);
+        const path = side ? trackPath(side, 'imageHash') : 'imageHash';
+        let next = touchRowField(row, path, asset.hash, stamp);
+        // If assigning a property-specific photo to a shot that has no shared photo yet, seed the shared photo too
+        if (side && !next.imageHash) {
+          next = touchRowField(next, 'imageHash', asset.hash, stamp);
+        }
         if (!next.shotNum.trim()) {
           const guess = extractShotNumber(asset.fileName);
           if (guess) next = touchRowField(next, 'shotNum', guess, stamp);
         }
         return {
           doc: pruneUnusedAssets({ ...s.doc, assets, rows: { ...s.doc.rows, [rowId]: next } }),
+          revision: s.revision + 1,
+          lastEdit: uniqueEdit(),
+        };
+      });
+    },
+
+    clearTrackImage: (rowId, side) => {
+      const stamp = stampNow();
+      set((s) => {
+        const row = s.doc.rows[rowId];
+        if (!row) return s;
+        let next = row;
+        if (trackOf(row, side).imageHash) {
+          next = touchRowField(next, trackPath(side, 'imageHash'), '', stamp);
+        }
+        if (trackOf(row, side).elvisAssetId) {
+          next = touchRowField(next, trackPath(side, 'elvisAssetId'), '', stamp);
+          next = touchRowField(next, trackPath(side, 'elvisName'), '', stamp);
+          next = touchRowField(next, trackPath(side, 'elvisPath'), '', stamp);
+        }
+        if (next === row) return s;
+        return {
+          doc: pruneUnusedAssets({ ...s.doc, rows: { ...s.doc.rows, [rowId]: next } }),
           revision: s.revision + 1,
           lastEdit: uniqueEdit(),
         };

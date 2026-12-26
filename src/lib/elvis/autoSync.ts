@@ -6,7 +6,12 @@ import { currentUserName, stampNow } from '@/lib/identity';
 import { emptySummary, summaryChanged, type DeltaFile, type MergeSummary } from '@/lib/delta';
 import { packDelta, unpackDelta } from '@/lib/projectFiles';
 import { useTrackerStore } from '@/state/useTrackerStore';
-import type { TrackerDocument } from '@/state/schema';
+import {
+  effectiveElvisAsset,
+  effectiveImageHash,
+  type Side,
+  type TrackerDocument,
+} from '@/state/schema';
 import {
   mergeOpticPlanPackage,
   parseOpticPlanPayload,
@@ -125,7 +130,7 @@ const INDEX_GRACE_MS = 5 * 60_000;
 const restingStatus = (): SyncStatus => (!desktop() ? 'unavailable' : isConfigured(useSyncStore.getState().config) ? 'idle' : 'not-configured');
 
 /** Does this project have anything to sync? */
-const hasWork = (doc: TrackerDocument) => Boolean(doc.elvisFile.trim()) || doc.rowIds.some((id) => doc.rows[id]?.elvisAssetId);
+const hasWork = (doc: TrackerDocument) => Boolean(doc.elvisFile.trim()) || linkedAssetIds(doc).length > 0;
 
 /* ------------------------------------------------------------------ *
  * Configuration
@@ -611,11 +616,14 @@ export async function assetThumbUrl(hit: ElvisHit): Promise<string | null> {
 }
 
 /**
- * Link a shot to an Elvis asset — the retoucher's step once their first
- * pass is in Elvis. The shot's picture becomes the asset's preview at once;
- * the link reaches the other sites through the shared file.
+ * Link a shot (or a specific property track when `side` is given) to an Elvis asset.
+ * The picture becomes the asset's preview at once; the link reaches other sites via the shared file.
  */
-export async function linkShot(rowId: string, hit: ElvisHit): Promise<{ ok: boolean; warning?: string }> {
+export async function linkShot(
+  rowId: string,
+  hit: ElvisHit,
+  side?: Side | null,
+): Promise<{ ok: boolean; warning?: string }> {
   const bridge = desktop();
   if (!bridge) return { ok: false, warning: 'Elvis needs the desktop app.' };
   let preview: { asset: Awaited<ReturnType<typeof importImageBytes>>; version: string } | undefined;
@@ -634,14 +642,14 @@ export async function linkShot(rowId: string, hit: ElvisHit): Promise<{ ok: bool
 
   const store = useTrackerStore.getState();
   if (!store.doc.rows[rowId]) return { ok: false, warning: 'That shot no longer exists.' };
-  store.applyMergedDoc(linkRow(store.doc, rowId, factsOf(hit), stampNow(), preview));
+  store.applyMergedDoc(linkRow(store.doc, rowId, factsOf(hit), stampNow(), preview, side));
   return { ok: true, warning };
 }
 
-/** Unlink a shot from Elvis. Its picture stays. */
-export function unlinkShot(rowId: string) {
+/** Unlink a shot (or a specific property track when `side` is given) from Elvis. Its picture stays. */
+export function unlinkShot(rowId: string, side?: Side | null) {
   const store = useTrackerStore.getState();
-  store.applyMergedDoc(unlinkRow(store.doc, rowId, stampNow()));
+  store.applyMergedDoc(unlinkRow(store.doc, rowId, stampNow(), side));
 }
 
 export interface HighResPreviewResult {
@@ -668,20 +676,22 @@ function probeImageDimensions(url: string): Promise<{ width: number; height: num
 }
 
 /**
- * Pull the highest-resolution preview available for a shot from Elvis on
- * demand when QC or an executive opens the Light-Booth Markup Studio.
+ * Pull the highest-resolution preview available for a shot (or its property-specific
+ * retouched asset when `side` is passed) from Elvis on demand.
  * Read-only: never writes to any photo asset in Elvis.
  */
-export async function fetchHighResElvisPreview(rowId: string): Promise<HighResPreviewResult> {
+export async function fetchHighResElvisPreview(rowId: string, side?: Side | null): Promise<HighResPreviewResult> {
   const store = useTrackerStore.getState();
   const row = store.doc.rows[rowId];
   if (!row) return { ok: false, error: 'Shot not found.' };
 
   const bridge = desktop();
   const { config } = useSyncStore.getState();
+  const elvis = effectiveElvisAsset(row, side);
+  const imgHash = effectiveImageHash(row, side);
 
-  if (row.elvisAssetId && bridge && isConfigured(config)) {
-    const found = await bridge.elvisAssetsById(config, [row.elvisAssetId]);
+  if (elvis.assetId && bridge && isConfigured(config)) {
+    const found = await bridge.elvisAssetsById(config, [elvis.assetId]);
     if (found.ok && found.hits?.[0]) {
       const hit = found.hits[0];
       const facts = factsOf(hit);
@@ -707,7 +717,7 @@ export async function fetchHighResElvisPreview(rowId: string): Promise<HighResPr
           try {
             const curDoc = useTrackerStore.getState().doc;
             const held = curDoc.elvisPreviews[hit.id];
-            const curAsset = row.imageHash ? curDoc.assets[row.imageHash] : undefined;
+            const curAsset = imgHash ? curDoc.assets[imgHash] : undefined;
             const isHigherRes =
               dims != null &&
               curAsset != null &&
@@ -741,14 +751,14 @@ export async function fetchHighResElvisPreview(rowId: string): Promise<HighResPr
     }
   }
 
-  const localAsset = row.imageHash ? store.doc.assets[row.imageHash] : undefined;
+  const localAsset = imgHash ? store.doc.assets[imgHash] : undefined;
   if (localAsset?.reviewUrl) {
     return {
       ok: true,
       url: localAsset.reviewUrl,
       revokeOnClose: false,
       source: 'local',
-      fileName: localAsset.fileName || row.elvisName || row.shotNum,
+      fileName: localAsset.fileName || elvis.name || row.shotNum,
       width: localAsset.width,
       height: localAsset.height,
     };
@@ -759,12 +769,12 @@ export async function fetchHighResElvisPreview(rowId: string): Promise<HighResPr
       url: localAsset.thumbUrl,
       revokeOnClose: false,
       source: 'local-thumb',
-      fileName: localAsset.fileName || row.elvisName || row.shotNum,
+      fileName: localAsset.fileName || elvis.name || row.shotNum,
     };
   }
   return {
     ok: false,
-    error: row.elvisAssetId
+    error: elvis.assetId
       ? 'Connect to Elvis in the Desktop app to pull the high-res preview.'
       : 'No photo attached to this shot yet.',
   };

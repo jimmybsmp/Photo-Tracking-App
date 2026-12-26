@@ -6,6 +6,8 @@ import { propertyStyle } from '@/state/properties';
 import {
   REJECT_LABELS,
   STAGE_LABELS,
+  effectiveImageHash,
+  hasCustomPropertyAsset,
   stagePath,
   trackOf,
   trackPath,
@@ -252,10 +254,16 @@ function PropertySection({ row, prop, hotkey }: { row: ShotRow; prop: PropertyDe
   const setField = useTrackerStore((s) => s.setField);
   const toggleStage = useTrackerStore((s) => s.toggleStage);
   const setQcDecision = useTrackerStore((s) => s.setQcDecision);
+  const clearTrackImage = useTrackerStore((s) => s.clearTrackImage);
+  const assets = useTrackerStore((s) => s.doc.assets);
   const identity = useIdentity();
+  const properties = useProperties();
   const retouchers = useRetouchers();
+  const { importInto } = useFileImport();
+  const propFileRef = useRef<HTMLInputElement>(null);
   const myStaffName = identity?.role === 'staff' ? identity.name.trim() : '';
   const side = prop.id;
+  const isSharedShot = activeSides(row, properties).length > 1;
   const stages = applicableStages(row);
   const next = nextStage(row, side);
   const { done, total } = sideProgress(row, side);
@@ -263,6 +271,9 @@ function PropertySection({ row, prop, hotkey }: { row: ShotRow; prop: PropertyDe
   const rejects = rejectsOf(row, side);
   const text = (path: RowFieldPath, value: string) => setField(row.id, path, value, { typing: true });
   const officeRejectStamp = row.fieldTimes[trackPath(side, 'officeReject')];
+  const propImgHash = effectiveImageHash(row, side);
+  const propAsset = propImgHash ? assets[propImgHash] : undefined;
+  const isCustomPropAsset = hasCustomPropertyAsset(row, side);
 
   return (
     <section className={`property-section ${rejects.length ? 'property-rejected' : ''}`} style={propertyStyle(prop.color) as CSSProperties}>
@@ -293,6 +304,60 @@ function PropertySection({ row, prop, hotkey }: { row: ShotRow; prop: PropertyDe
           🔔 Notify Exec
         </button>
       </header>
+
+      {isSharedShot && (
+        <div className="prop-asset-strip">
+          {propAsset?.thumbUrl ? (
+            <img
+              src={propAsset.thumbUrl}
+              alt=""
+              className="prop-asset-mini-thumb"
+              onClick={() => useUiStore.getState().openFullScreen(row.id, side, 'compare')}
+              title={`Click to compare previews across all properties`}
+            />
+          ) : (
+            <span className="prop-asset-mini-thumb prop-asset-mini-empty" />
+          )}
+          <div className="prop-asset-strip-meta">
+            <span className={`prop-asset-badge ${isCustomPropAsset ? 'is-custom' : ''}`}>
+              {isCustomPropAsset ? `Custom ${prop.short} Asset` : 'Using Shared Preview'}
+            </span>
+            <span className="muted small prop-asset-fname" title={p.elvisName || propAsset?.fileName || ''}>
+              {p.elvisName || propAsset?.fileName || 'No file yet'}
+            </span>
+          </div>
+          <div className="prop-asset-strip-actions">
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => propFileRef.current?.click()}
+              title={`Attach a separate retouched file just for ${prop.name}`}
+            >
+              {isCustomPropAsset ? 'Replace' : `Custom ${prop.short}`}
+            </button>
+            {isCustomPropAsset && (
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={() => clearTrackImage(row.id, side)}
+                title="Revert this property to use the shared shot photo"
+              >
+                Use Shared
+              </button>
+            )}
+            <input
+              ref={propFileRef}
+              type="file"
+              accept="image/*"
+              hidden
+              onChange={(e) => {
+                void importInto(row.id, e.target.files?.[0], side);
+                e.target.value = '';
+              }}
+            />
+          </div>
+        </div>
+      )}
 
       <div className="field-label">
         <span>Role (Select vs Alt)</span>

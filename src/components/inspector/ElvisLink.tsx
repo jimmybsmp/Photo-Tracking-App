@@ -5,27 +5,88 @@ import { alreadyLinked, assetModifiedAt, factsOf } from '@/lib/elvis/link';
 import { isConfigured, type ElvisHit } from '@/lib/elvis/types';
 import { stampTime } from '@/lib/format';
 import { toast } from '@/lib/toast';
+import { activeSides } from '@/state/selectors';
 import { useTrackerStore } from '@/state/useTrackerStore';
-import type { ShotRow } from '@/state/schema';
+import { trackOf, trackPath, type ShotRow, type Side } from '@/state/schema';
+import { useProperties } from '@/components/ui/hooks';
 
 /**
- * A shot's link to its Elvis asset — the retoucher's step once their first
- * pass is in Elvis. Paste the asset's id or a link to it, or search by name
- * (the box starts with the shot number, so usually it's one click), check
- * the picture, link. From then on the shot shows that asset's latest preview.
+ * A shot's link to its Elvis asset — supporting both a shared link for the
+ * whole shot AND an optional property-specific Elvis link (e.g. a Magazine
+ * version with extra clothing retouching vs a Press Release version).
  */
-export function ElvisLink({ row }: { row: ShotRow }) {
+export function ElvisLink({ row, side }: { row: ShotRow; side?: Side | null }) {
   const connected = useSyncStore((s) => isConfigured(s.config));
-  const missing = useSyncStore((s) => Boolean(row.elvisAssetId) && s.missing.includes(row.elvisAssetId));
+  const properties = useProperties();
+  const sides = activeSides(row, properties);
+  const canScopeToProperty = Boolean(side && sides.length > 1);
+  const prop = side ? properties.find((p) => p.id === side) : null;
+  const track = side ? trackOf(row, side) : null;
+  const hasTrackLink = Boolean(track?.elvisAssetId);
+
+  const [scope, setScope] = useState<'property' | 'shared'>(() =>
+    canScopeToProperty && hasTrackLink ? 'property' : 'shared',
+  );
+
+  // Sync default scope when switching rows or properties
+  useEffect(() => {
+    setScope(canScopeToProperty && hasTrackLink ? 'property' : 'shared');
+  }, [row.id, side, canScopeToProperty, hasTrackLink]);
+
+  const activeSideTarget: Side | null = canScopeToProperty && scope === 'property' ? (side ?? null) : null;
+  const activeAssetId = activeSideTarget ? track?.elvisAssetId ?? '' : row.elvisAssetId;
+  const activeName = activeSideTarget ? track?.elvisName ?? '' : row.elvisName;
+  const activePath = activeSideTarget ? track?.elvisPath ?? '' : row.elvisPath;
+  const activeStamp = activeSideTarget
+    ? row.fieldTimes[trackPath(activeSideTarget, 'elvisAssetId')]
+    : row.fieldTimes.elvisAssetId;
+
+  const missing = useSyncStore((s) => Boolean(activeAssetId) && s.missing.includes(activeAssetId));
 
   if (!isDesktop()) return null;
+
   return (
     <section className="inspector-section elvis-link">
-      <h3>Elvis</h3>
-      {row.elvisAssetId ? (
-        <Linked row={row} missing={missing} />
+      <div className="elvis-link-head">
+        <h3>Elvis</h3>
+        {canScopeToProperty && prop && (
+          <div className="segmented segmented-sm" title="Link one shared Elvis file for all properties, or a dedicated retouched file for this property">
+            <button
+              type="button"
+              className={scope === 'shared' ? 'seg-active' : ''}
+              onClick={() => setScope('shared')}
+            >
+              Shared{row.elvisAssetId ? ' ✓' : ''}
+            </button>
+            <button
+              type="button"
+              className={scope === 'property' ? 'seg-active' : ''}
+              onClick={() => setScope('property')}
+            >
+              {prop.short} Only{hasTrackLink ? ' ✓' : ''}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {activeAssetId ? (
+        <Linked
+          rowId={row.id}
+          side={activeSideTarget}
+          propName={prop?.name}
+          assetId={activeAssetId}
+          name={activeName}
+          path={activePath}
+          stamp={activeStamp}
+          missing={missing}
+        />
       ) : connected ? (
-        <Finder key={row.id} row={row} />
+        <Finder
+          key={`${row.id}:${activeSideTarget ?? 'shared'}`}
+          row={row}
+          side={activeSideTarget}
+          propName={prop?.name}
+        />
       ) : (
         <p className="muted small">Connect to Elvis (top right) to link this shot to its retouched file.</p>
       )}
@@ -33,15 +94,32 @@ export function ElvisLink({ row }: { row: ShotRow }) {
   );
 }
 
-function Linked({ row, missing }: { row: ShotRow; missing: boolean }) {
-  const stamp = row.fieldTimes.elvisAssetId;
+function Linked({
+  rowId,
+  side,
+  propName,
+  assetId,
+  name,
+  path,
+  stamp,
+  missing,
+}: {
+  rowId: string;
+  side: Side | null;
+  propName?: string;
+  assetId: string;
+  name: string;
+  path: string;
+  stamp?: { t: number; u?: string };
+  missing: boolean;
+}) {
   return (
     <div className="linked">
       <div className="linked-name">
-        <span className="pill pill-elvis">Linked</span>
-        <span title={row.elvisAssetId}>{row.elvisName || row.elvisAssetId}</span>
+        <span className="pill pill-elvis">{side ? `${propName || side} Only` : 'Linked'}</span>
+        <span title={assetId}>{name || assetId}</span>
       </div>
-      {row.elvisPath && <div className="muted small">{row.elvisPath}</div>}
+      {path && <div className="muted small">{path}</div>}
       {stamp?.u && (
         <div className="muted small">
           Linked by {stamp.u} · {stampTime(stamp.t)}
@@ -50,12 +128,17 @@ function Linked({ row, missing }: { row: ShotRow; missing: boolean }) {
       {missing && (
         <p className="notice small">Elvis no longer has this asset, or this account can't see it. The last picture stays.</p>
       )}
-      <p className="muted small">The picture updates whenever a new version is checked in to Elvis.</p>
+      <p className="muted small">
+        {side
+          ? `Only ${propName || side} uses this Elvis asset; other properties keep their own preview.`
+          : 'The picture updates whenever a new version is checked in to Elvis.'}
+      </p>
       <button
         type="button"
         className="btn btn-sm btn-ghost"
         onClick={() => {
-          if (confirm('Unlink this shot from Elvis? Its current picture stays.')) unlinkShot(row.id);
+          const scopeText = side ? `${propName || side}'s custom Elvis link` : 'this shot from Elvis';
+          if (confirm(`Unlink ${scopeText}? Its current picture stays.`)) unlinkShot(rowId, side);
         }}
       >
         Unlink
@@ -64,7 +147,7 @@ function Linked({ row, missing }: { row: ShotRow; missing: boolean }) {
   );
 }
 
-function Finder({ row }: { row: ShotRow }) {
+function Finder({ row, side, propName }: { row: ShotRow; side: Side | null; propName?: string }) {
   const [text, setText] = useState(row.shotNum);
   const [hits, setHits] = useState<ElvisHit[] | null>(null);
   const [more, setMore] = useState(false);
@@ -97,9 +180,12 @@ function Finder({ row }: { row: ShotRow }) {
     if (other && !confirm(`${factsOf(hit).name} is already linked to shot ${other.shotNum || 'without a number'}. Link it here too?`)) return;
     setLinking(hit.id);
     try {
-      const result = await linkShot(row.id, hit);
+      const result = await linkShot(row.id, hit, side);
       if (!result.ok) setError(result.warning ?? 'Could not link.');
-      else toast(result.warning ?? `Linked to ${factsOf(hit).name}`, result.warning ? 'bad' : 'good', result.warning ? 6000 : undefined);
+      else {
+        const suffix = side ? ` (${propName || side} only)` : '';
+        toast(result.warning ?? `Linked to ${factsOf(hit).name}${suffix}`, result.warning ? 'bad' : 'good', result.warning ? 6000 : undefined);
+      }
     } finally {
       setLinking(null);
     }
@@ -107,7 +193,11 @@ function Finder({ row }: { row: ShotRow }) {
 
   return (
     <div className="finder">
-      <p className="muted small">Once the retouched file is in Elvis: paste its id or link, or find it by name.</p>
+      <p className="muted small">
+        {side
+          ? `Link a dedicated Elvis file just for ${propName || side} (leaves other properties untouched).`
+          : 'Once the retouched file is in Elvis: paste its id or link, or find it by name.'}
+      </p>
       <div className="row-gap">
         <input
           className="field"

@@ -84,11 +84,33 @@ export function isOwnRelayFile(
   return rawName.includes(`--${tag}-`);
 }
 
-/** A row as it goes into the file: no picture reference for a shot linked to Elvis. */
+/** A row as it goes into the file: no picture reference for any shot or property track linked to Elvis. */
 function forFile(row: ShotRow): ShotRow {
-  if (!row.elvisAssetId || !row.imageHash) return row;
-  const { imageHash: _dropped, ...fieldTimes } = row.fieldTimes;
-  return { ...row, imageHash: null, fieldTimes };
+  let nextRow = row;
+  let fieldTimes: ShotRow['fieldTimes'] | null = null;
+  let tracks: ShotRow['tracks'] | null = null;
+
+  if (row.elvisAssetId && row.imageHash) {
+    fieldTimes = { ...row.fieldTimes };
+    delete fieldTimes.imageHash;
+    nextRow = { ...nextRow, imageHash: null };
+  }
+
+  for (const [side, t] of Object.entries(row.tracks)) {
+    if (t?.elvisAssetId && t.imageHash) {
+      tracks = tracks ?? { ...row.tracks };
+      tracks[side] = { ...t, imageHash: '' };
+      fieldTimes = fieldTimes ?? { ...row.fieldTimes };
+      delete fieldTimes[`${side}.imageHash`];
+    }
+  }
+
+  if (!fieldTimes && !tracks) return row;
+  return {
+    ...nextRow,
+    ...(tracks ? { tracks } : {}),
+    ...(fieldTimes ? { fieldTimes } : {}),
+  };
 }
 
 /** What this site would check in: the whole shoot, no pixels. */
@@ -99,7 +121,7 @@ export function sharedPayload(doc: TrackerDocument): DeltaFile {
   return { ...delta, rows, assets: {} };
 }
 
-/** The pictures only this project has: shots not linked to Elvis, QC reject ref JPEGs, and slot page templates. */
+/** The pictures only this project has: unlinked shots, unlinked per-property retouches, QC reject refs, and slot page templates. */
 function unlinkedImageHashes(doc: TrackerDocument): { hashes: string[]; templateHashes: Set<string> } {
   const hashes = new Set<string>();
   const templateHashes = new Set<string>();
@@ -108,8 +130,10 @@ function unlinkedImageHashes(doc: TrackerDocument): { hashes: string[]; template
     if (!row) continue;
     if (!row.elvisAssetId && row.imageHash && doc.assets[row.imageHash]) hashes.add(row.imageHash);
     for (const side in row.tracks) {
-      const refHash = row.tracks[side]?.qcRejectRefHash;
-      if (refHash && doc.assets[refHash]) hashes.add(refHash);
+      const t = row.tracks[side];
+      if (!t) continue;
+      if (!t.elvisAssetId && t.imageHash && doc.assets[t.imageHash]) hashes.add(t.imageHash);
+      if (t.qcRejectRefHash && doc.assets[t.qcRejectRefHash]) hashes.add(t.qcRejectRefHash);
     }
   }
   for (const tpl of Object.values(doc.slotTemplates ?? {})) {
@@ -171,7 +195,7 @@ export function mergeShared(doc: TrackerDocument, copies: DeltaFile[]): { doc: T
 
 /**
  * Take the thumbnails this project is missing from the photos file — only
- * for shots and page templates it has, and never over a full-size picture it already holds.
+ * for shots, per-property overrides, and page templates it has, never over a full-size picture it already holds.
  */
 export function mergePhotos(doc: TrackerDocument, copies: DeltaFile[]): { doc: TrackerDocument; added: number } {
   const wanted = new Set<string>();
@@ -180,8 +204,10 @@ export function mergePhotos(doc: TrackerDocument, copies: DeltaFile[]): { doc: T
     if (!row) continue;
     if (row.imageHash) wanted.add(row.imageHash);
     for (const side in row.tracks) {
-      const refHash = row.tracks[side]?.qcRejectRefHash;
-      if (refHash) wanted.add(refHash);
+      const t = row.tracks[side];
+      if (!t) continue;
+      if (t.imageHash) wanted.add(t.imageHash);
+      if (t.qcRejectRefHash) wanted.add(t.qcRejectRefHash);
     }
   }
   for (const tpl of Object.values(doc.slotTemplates ?? {})) {

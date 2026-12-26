@@ -15,6 +15,8 @@ import {
   PIPELINE_STAGES,
   REJECT_LABELS,
   STAGE_LABELS,
+  effectiveImageHash,
+  hasCustomPropertyAsset,
   stagePath,
   trackOf,
   trackPath,
@@ -83,7 +85,8 @@ function TrackerRowImpl({
   onJumpToProperty,
 }: TrackerRowProps) {
   const row = useTrackerStore((s) => s.doc.rows[rowId]);
-  const thumbUrl = useTrackerStore((s) => (row?.imageHash ? s.doc.assets[row.imageHash]?.thumbUrl : undefined));
+  const thumbHash = row ? effectiveImageHash(row, focusedProp?.id) : null;
+  const thumbUrl = useTrackerStore((s) => (thumbHash ? s.doc.assets[thumbHash]?.thumbUrl : undefined));
   const showThumbnails = useTrackerStore((s) => s.doc.sheet.showThumbnails);
   const selected = useTrackerStore((s) => s.selectedRowIds.includes(rowId));
   const setField = useTrackerStore((s) => s.setField);
@@ -188,7 +191,8 @@ function TrackerRowImpl({
         e.preventDefault();
         if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
           e.stopPropagation();
-          void importInto(rowId, e.dataTransfer.files[0]);
+          const dropSide = focusedProp && active.length > 1 ? focusedProp.id : null;
+          void importInto(rowId, e.dataTransfer.files[0], dropSide);
           return;
         }
         const dragged = e.dataTransfer.getData(ROW_DRAG_TYPE);
@@ -214,15 +218,26 @@ function TrackerRowImpl({
       {showThumbnails && (
         <td className="col-photo sticky-col sticky-col-3 center">
           {thumbUrl ? (
-            <img
-              className={`sheet-thumb ${roleVariant === 'alt' ? 'sheet-thumb-alt' : ''}`}
-              src={thumbUrl}
-              alt=""
-              loading="lazy"
-              decoding="async"
-              onClick={() => openRow(rowId)}
-              title="Click to inspect · drop a photo here to replace"
-            />
+            <div className="sheet-thumb-wrap">
+              <img
+                className={`sheet-thumb ${roleVariant === 'alt' ? 'sheet-thumb-alt' : ''}`}
+                src={thumbUrl}
+                alt=""
+                loading="lazy"
+                decoding="async"
+                onClick={() => openRow(rowId)}
+                title={
+                  focusedProp && hasCustomPropertyAsset(row, focusedProp.id)
+                    ? `Custom ${focusedProp.name} retouch preview · click to inspect · drop a photo to replace for ${focusedProp.name}`
+                    : 'Click to inspect · drop a photo here to replace'
+                }
+              />
+              {focusedProp && active.length > 1 && hasCustomPropertyAsset(row, focusedProp.id) && (
+                <span className="sheet-thumb-custom-tag" title={`Separate retouched asset for ${focusedProp.name}`}>
+                  {focusedProp.short}
+                </span>
+              )}
+            </div>
           ) : (
             <button
               type="button"

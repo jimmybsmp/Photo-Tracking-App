@@ -7,6 +7,7 @@ import { create } from 'zustand';
 export interface ShotTarget {
   rowId: string;
   side: string;
+  initialMode?: 'photo' | 'layout' | 'compare';
 }
 
 export interface NotifyExecTarget {
@@ -30,7 +31,7 @@ interface UiStore {
   closeProperties: () => void;
   /** Full-screen shot review & inline-edit studio (opened with Spacebar or expand icon). */
   fullScreenTarget: ShotTarget | null;
-  openFullScreen: (rowId: string, side: string) => void;
+  openFullScreen: (rowId: string, side: string, initialMode?: ShotTarget['initialMode']) => void;
   closeFullScreen: () => void;
   /** Currently selected or hovered shot card in Layout, so Spacebar knows which shot to open. */
   focusedShot: ShotTarget | null;
@@ -63,7 +64,7 @@ export const useUiStore = create<UiStore>((set, get) => ({
   openProperties: () => set({ propertiesOpen: true }),
   closeProperties: () => set({ propertiesOpen: false }),
   fullScreenTarget: null,
-  openFullScreen: (rowId, side) => set({ fullScreenTarget: { rowId, side } }),
+  openFullScreen: (rowId, side, initialMode) => set({ fullScreenTarget: { rowId, side, initialMode } }),
   closeFullScreen: () => set({ fullScreenTarget: null }),
   focusedShot: null,
   setFocusedShot: (target) => set({ focusedShot: target }),

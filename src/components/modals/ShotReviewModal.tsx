@@ -12,11 +12,13 @@ import {
   Bell,
   ChevronLeft,
   ChevronRight,
+  Columns2,
   Crop as CropIcon,
   ImagePlus,
   LayoutTemplate,
   PenTool,
   RefreshCw,
+  RotateCcw,
   Trash2,
   X,
 } from 'lucide-react';
@@ -33,12 +35,17 @@ import { propertyStyle } from '@/state/properties';
 import {
   MAX_CROP_ZOOM,
   STAGE_LABELS,
+  effectiveElvisAsset,
+  effectiveImageHash,
+  hasCustomPropertyAsset,
+  hasDistinctPropertyAssets,
   slotTemplateKey,
   stagePath,
   trackOf,
   trackPath,
   type Crop,
   type PipelineStage,
+  type PropertyDef,
   type RowFieldPath,
   type ShotType,
   type Side,
@@ -64,18 +71,23 @@ const ZOOM_PRESETS = [
   { label: '400%', value: 4 },
 ];
 
+type StageMode = 'photo' | 'layout' | 'compare';
+
 /**
  * Full-screen Spacebar Shot Review & Edit Studio:
- * Left (~68%): High-res zoomable photo (auto-pulled from Elvis when linked) OR live
- *              "In Page Layout" composite with crop controls & bold status outline.
+ * Left (~68%): High-res zoomable photo (auto-pulled from Elvis when linked), live
+ *              "In Page Layout" composite with crop controls, OR "Verify Props"
+ *              side-by-side comparison across properties for shared shots with
+ *              separate retouched versions.
  * Right (~32%): Every key option editable right there — Shot #, Slide/Spread #,
- *               Retoucher, Notes, QC OK / QC Reject, Approved / Disapprove, Elvis link,
- *               Comments, Notify Exec, Replace Photo, Delete.
+ *               Retoucher, Notes, QC OK / QC Reject, Approved / Disapprove, Runs In
+ *               (+ Property), per-property Elvis link, Comments, Notify Exec, Replace Photo.
  */
 export function ShotReviewModal() {
   const target = useUiStore((s) => s.fullScreenTarget);
   const closeFullScreen = useUiStore((s) => s.closeFullScreen);
   const openFullScreen = useUiStore((s) => s.openFullScreen);
+  const openProperties = useUiStore((s) => s.openProperties);
   const setFocusedShot = useUiStore((s) => s.setFocusedShot);
   const openQcMarkup = useUiStore((s) => s.openQcMarkup);
 
@@ -85,6 +97,7 @@ export function ShotReviewModal() {
   const toggleStage = useTrackerStore((s) => s.toggleStage);
   const setQcDecision = useTrackerStore((s) => s.setQcDecision);
   const setQcReadyForRecheck = useTrackerStore((s) => s.setQcReadyForRecheck);
+  const clearTrackImage = useTrackerStore((s) => s.clearTrackImage);
   const deleteRows = useTrackerStore((s) => s.deleteRows);
 
   const properties = useProperties();
@@ -96,7 +109,15 @@ export function ShotReviewModal() {
   const side: Side = target?.side ?? properties[0]?.id ?? 'mag';
   const prop = properties.find((p) => p.id === side) ?? properties[0] ?? null;
   const track = row && prop ? trackOf(row, prop.id) : null;
-  const localAsset = row?.imageHash ? doc.assets[row.imageHash] : undefined;
+  const effectiveHash = row && prop ? effectiveImageHash(row, prop.id) : null;
+  const effectiveElvis = row && prop ? effectiveElvisAsset(row, prop.id) : null;
+  const localAsset = effectiveHash ? doc.assets[effectiveHash] : undefined;
+  const sides = useMemo(() => (row ? activeSides(row, properties) : []), [row, properties]);
+  const isSharedShot = sides.length > 1;
+  const hasDistinctAssets = useMemo(
+    () => (row ? hasDistinctPropertyAssets(row, sides) : false),
+    [row, sides],
+  );
 
   const tplKey = prop && track?.position.trim() ? slotTemplateKey(prop.id, track.position) : '';
   const slotTemplate = tplKey ? doc.slotTemplates?.[tplKey] : undefined;
@@ -143,15 +164,26 @@ export function ShotReviewModal() {
   const [imageDims, setImageDims] = useState<{ width: number; height: number } | null>(null);
   const [loadingHighRes, setLoadingHighRes] = useState(false);
   const blobUrlRef = useRef<string | null>(null);
-  const fileRef = useRef<HTMLInputElement>(null);
+  const sharedFileRef = useRef<HTMLInputElement>(null);
+  const propFileRef = useRef<HTMLInputElement>(null);
+  const compareUploadTargetRef = useRef<Side | null>(null);
+  const compareFileRef = useRef<HTMLInputElement>(null);
 
   // Stage view & zoom/pan state
-  const [stageMode, setStageMode] = useState<'photo' | 'layout'>('photo');
+  const [stageMode, setStageMode] = useState<StageMode>(() => target?.initialMode ?? 'photo');
+  const [compareUseLayout, setCompareUseLayout] = useState(false);
   const [cropEditing, setCropEditing] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const panDragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
   const backdropDownRef = useRef(false);
+
+  // Sync stageMode if opened with an explicit initialMode (e.g. "Verify Side-by-Side" from a card)
+  useEffect(() => {
+    if (target?.initialMode) {
+      setStageMode(target.initialMode);
+    }
+  }, [target?.rowId, target?.initialMode]);
 
   // Buffered position input so editing Slide/Spread # doesn't jump slots on every keystroke
   const [posDraft, setPosDraft] = useState('');
@@ -167,10 +199,10 @@ export function ShotReviewModal() {
   }, []);
 
   const loadPreview = useCallback(
-    async (rowIdToLoad: string, showToast = false, isCancelled?: () => boolean) => {
+    async (rowIdToLoad: string, sideToLoad: Side, showToast = false, isCancelled?: () => boolean) => {
       setLoadingHighRes(true);
       try {
-        const res = await fetchHighResElvisPreview(rowIdToLoad);
+        const res = await fetchHighResElvisPreview(rowIdToLoad, sideToLoad);
         if (isCancelled?.()) {
           if (res.ok && res.url && res.revokeOnClose) URL.revokeObjectURL(res.url);
           return;
@@ -209,9 +241,9 @@ export function ShotReviewModal() {
     [revokeCurrentBlob],
   );
 
-  // Reload high-res preview & reset zoom whenever switching shots
+  // Reload high-res preview & reset zoom whenever switching shots, properties, or asset overrides
   useEffect(() => {
-    if (!target || !row) return undefined;
+    if (!target || !row || !prop) return undefined;
     let cancelled = false;
     setZoom(1);
     setPan({ x: 0, y: 0 });
@@ -220,23 +252,26 @@ export function ShotReviewModal() {
     setHighResSource(null);
     setImageDims(localAsset && localAsset.width > 0 ? { width: localAsset.width, height: localAsset.height } : null);
     revokeCurrentBlob();
-    if (row.imageHash || row.elvisAssetId) {
-      void loadPreview(row.id, false, () => cancelled);
+    if (effectiveHash || effectiveElvis?.assetId) {
+      void loadPreview(row.id, prop.id, false, () => cancelled);
     }
     return () => {
       cancelled = true;
       revokeCurrentBlob();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [target?.rowId, row?.imageHash, row?.elvisAssetId]);
+  }, [target?.rowId, prop?.id, effectiveHash, effectiveElvis?.assetId]);
 
-  // Fall back to 'photo' mode if navigating to a slot that has no page template
+  // Fall back to 'photo' mode if current mode no longer applies
   useEffect(() => {
     if (!hasPageTemplate && stageMode === 'layout') {
       setStageMode('photo');
       setCropEditing(false);
     }
-  }, [hasPageTemplate, stageMode]);
+    if (!isSharedShot && stageMode === 'compare') {
+      setStageMode('photo');
+    }
+  }, [hasPageTemplate, isSharedShot, stageMode]);
 
   const stepTo = useCallback(
     (nextRowId: string | null) => {
@@ -251,8 +286,13 @@ export function ShotReviewModal() {
   useEffect(() => {
     if (!target || !row || !prop) return undefined;
     const onKeyDown = (e: KeyboardEvent) => {
-      // Do not intercept keys if QC Markup modal is open on top of us
-      if (useUiStore.getState().qcMarkupTarget || useUiStore.getState().notifyExecTarget) return;
+      if (
+        useUiStore.getState().qcMarkupTarget ||
+        useUiStore.getState().notifyExecTarget ||
+        useUiStore.getState().propertiesOpen
+      ) {
+        return;
+      }
       const el = e.target as HTMLElement;
       const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName) || el.isContentEditable;
 
@@ -304,11 +344,11 @@ export function ShotReviewModal() {
   if (!target || !row || !prop || !track) return null;
 
   const outline = shotOutlineStatus(row, prop.id);
-  const sides = activeSides(row, properties);
   const isLongshot = row.shotType === 'longshot';
   const isQcOk = track.pipeline.qc && !track.qcReject;
   const isQcReject = track.qcReject;
   const isFinalOk = track.pipeline.approved && !track.officeReject && !track.qcReject;
+  const isCustomPropAsset = hasCustomPropertyAsset(row, prop.id);
   const { total: markupTotal, fixed: markupFixed, readyForRecheck } = qcMarkupProgress(row, prop.id);
   const myStaffName = identity?.role === 'staff' ? identity.name.trim() : '';
   const displayUrl = highResUrl || localAsset?.reviewUrl || localAsset?.thumbUrl || undefined;
@@ -365,6 +405,14 @@ export function ShotReviewModal() {
             : localAsset
               ? 'Local Preview'
               : null;
+
+  const activePropDefs: PropertyDef[] = properties.filter((p) => sides.includes(p.id));
+  const anyCompareHasTemplate = activePropDefs.some((p) => {
+    const pos = trackOf(row, p.id).position.trim();
+    if (!pos) return false;
+    const tpl = doc.slotTemplates?.[slotTemplateKey(p.id, pos)];
+    return Boolean(tpl?.imageHash && doc.assets[tpl.imageHash] && tpl.box);
+  });
 
   const renderStageButton = (num: number, stage: PipelineStage, customLabel?: string) => {
     const done = track.pipeline[stage];
@@ -433,7 +481,7 @@ export function ShotReviewModal() {
             </div>
 
             <div className="srm-title-block">
-              <h2>{row.shotNum || row.elvisName || 'Untitled shot'}</h2>
+              <h2>{row.shotNum || effectiveElvis?.name || 'Untitled shot'}</h2>
               <span className="prop-pill" style={propertyStyle(prop.color) as CSSProperties}>
                 {prop.name}
                 {track.position ? ` · ${posLabel} ${track.position}` : ''}
@@ -441,6 +489,11 @@ export function ShotReviewModal() {
               <span className={`select-badge ${track.selectType === 'main' ? 'select-badge-main' : 'select-badge-alt'}`}>
                 {track.selectType === 'main' ? 'SELECT' : 'ALT'}
               </span>
+              {isSharedShot && isCustomPropAsset && (
+                <span className="srm-custom-asset-pill" title={`This shot has a custom retouched asset specifically for ${prop.name}`}>
+                  Custom {prop.short} Asset
+                </span>
+              )}
               {outline.id !== 'none' && (
                 <span className={`srm-outline-pill srm-outline-pill-${outline.id}`}>{outline.label}</span>
               )}
@@ -448,8 +501,8 @@ export function ShotReviewModal() {
           </div>
 
           <div className="srm-head-right">
-            {hasPageTemplate && (
-              <div className="segmented segmented-sm" title="Switch between full photo and page layout composite">
+            {(hasPageTemplate || isSharedShot) && (
+              <div className="segmented segmented-sm" title="Switch view mode">
                 <button
                   type="button"
                   className={stageMode === 'photo' ? 'seg-active' : ''}
@@ -460,21 +513,50 @@ export function ShotReviewModal() {
                 >
                   Full Photo
                 </button>
-                <button
-                  type="button"
-                  className={stageMode === 'layout' ? 'seg-active' : ''}
-                  onClick={() => {
-                    setStageMode('layout');
-                    setZoom(1);
-                    setPan({ x: 0, y: 0 });
-                  }}
-                >
-                  <LayoutTemplate size={12} /> In Page Layout
-                </button>
+                {hasPageTemplate && (
+                  <button
+                    type="button"
+                    className={stageMode === 'layout' ? 'seg-active' : ''}
+                    onClick={() => {
+                      setStageMode('layout');
+                      setZoom(1);
+                      setPan({ x: 0, y: 0 });
+                    }}
+                  >
+                    <LayoutTemplate size={12} /> In Page Layout
+                  </button>
+                )}
+                {isSharedShot && (
+                  <button
+                    type="button"
+                    className={stageMode === 'compare' ? 'seg-active' : ''}
+                    onClick={() => {
+                      setStageMode('compare');
+                      setCropEditing(false);
+                      setZoom(1);
+                      setPan({ x: 0, y: 0 });
+                    }}
+                    title="Verify each property's preview side-by-side for this shared shot"
+                  >
+                    <Columns2 size={12} /> Verify Props ({sides.length})
+                  </button>
+                )}
               </div>
             )}
 
-            {stageMode === 'photo' ? (
+            {stageMode === 'compare' && anyCompareHasTemplate && (
+              <button
+                type="button"
+                className={`btn btn-sm ${compareUseLayout ? 'btn-primary' : ''}`}
+                onClick={() => setCompareUseLayout((v) => !v)}
+                title="Toggle comparing raw retouched photos vs page layout composites"
+              >
+                <LayoutTemplate size={12} />
+                <span>{compareUseLayout ? 'In Page Layouts' : 'Show In Layouts'}</span>
+              </button>
+            )}
+
+            {stageMode === 'photo' && (
               <div className="segmented segmented-sm">
                 {ZOOM_PRESETS.map((z) => (
                   <button
@@ -490,21 +572,21 @@ export function ShotReviewModal() {
                   </button>
                 ))}
               </div>
-            ) : (
-              hasPageTemplate && (
-                <button
-                  type="button"
-                  className={`btn btn-sm ${cropEditing ? 'btn-primary' : ''}`}
-                  onClick={() => setCropEditing((v) => !v)}
-                  title="Drag & scroll photo inside the replaceable layout box"
-                >
-                  <CropIcon size={12} />
-                  <span>{cropEditing ? 'Done Cropping' : 'Crop in Box'}</span>
-                </button>
-              )
             )}
 
-            {(displayUrl || row.elvisAssetId) && (
+            {stageMode === 'layout' && hasPageTemplate && (
+              <button
+                type="button"
+                className={`btn btn-sm ${cropEditing ? 'btn-primary' : ''}`}
+                onClick={() => setCropEditing((v) => !v)}
+                title="Drag & scroll photo inside the replaceable layout box"
+              >
+                <CropIcon size={12} />
+                <span>{cropEditing ? 'Done Cropping' : 'Crop in Box'}</span>
+              </button>
+            )}
+
+            {(displayUrl || effectiveElvis?.assetId) && (
               <button
                 type="button"
                 className="btn btn-sm"
@@ -516,12 +598,12 @@ export function ShotReviewModal() {
               </button>
             )}
 
-            {row.elvisAssetId && (
+            {effectiveElvis?.assetId && stageMode !== 'compare' && (
               <button
                 type="button"
                 className="btn btn-sm btn-ghost"
                 disabled={loadingHighRes}
-                onClick={() => void loadPreview(row.id, true)}
+                onClick={() => void loadPreview(row.id, prop.id, true)}
                 title="Refresh high-resolution preview directly from Elvis"
               >
                 <RefreshCw size={12} className={loadingHighRes ? 'spin' : ''} />
@@ -538,27 +620,151 @@ export function ShotReviewModal() {
         {/* Body: Left Visual Stage + Right Full Editable Controls */}
         <div className="srm-body">
           <div
-            className={`srm-stage srm-stage-outline-${outline.id} ${zoom > 1.01 && stageMode === 'photo' ? 'srm-stage-pannable' : ''}`}
+            className={`srm-stage ${stageMode !== 'compare' ? `srm-stage-outline-${outline.id}` : ''} ${zoom > 1.01 && stageMode === 'photo' ? 'srm-stage-pannable' : ''}`}
             onWheel={handleWheelZoom}
             onMouseDown={handleStageMouseDown}
             onMouseMove={handleStageMouseMove}
             onMouseUp={handleStageMouseUp}
             onMouseLeave={handleStageMouseUp}
             onDragOver={(e) => {
-              if (e.dataTransfer.types.includes('Files')) {
+              if (stageMode !== 'compare' && e.dataTransfer.types.includes('Files')) {
                 e.preventDefault();
                 e.stopPropagation();
               }
             }}
             onDrop={(e) => {
-              if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+              if (stageMode !== 'compare' && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
                 e.preventDefault();
                 e.stopPropagation();
-                void importInto(row.id, e.dataTransfer.files[0]);
+                void importInto(row.id, e.dataTransfer.files[0], isSharedShot ? prop.id : null);
               }
             }}
           >
-            {stageMode === 'layout' && bgAsset && slotTemplate?.box ? (
+            {stageMode === 'compare' && isSharedShot ? (
+              <div className="srm-compare-grid">
+                <input
+                  ref={compareFileRef}
+                  type="file"
+                  accept="image/*"
+                  hidden
+                  onChange={(e) => {
+                    const targetSide = compareUploadTargetRef.current;
+                    if (targetSide) {
+                      void importInto(row.id, e.target.files?.[0], targetSide);
+                    }
+                    e.target.value = '';
+                  }}
+                />
+                {activePropDefs.map((p) => {
+                  const pTrack = trackOf(row, p.id);
+                  const pHash = effectiveImageHash(row, p.id);
+                  const pAsset = pHash ? doc.assets[pHash] : undefined;
+                  const pElvis = effectiveElvisAsset(row, p.id);
+                  const pCustom = hasCustomPropertyAsset(row, p.id);
+                  const pOutline = shotOutlineStatus(row, p.id);
+                  const pUrl = pAsset ? pAsset.reviewUrl || pAsset.thumbUrl : undefined;
+                  const pPos = pTrack.position.trim();
+                  const pTpl = pPos ? doc.slotTemplates?.[slotTemplateKey(p.id, pPos)] : undefined;
+                  const pBgAsset = pTpl?.imageHash ? doc.assets[pTpl.imageHash] : undefined;
+                  const pHasLayout = Boolean(compareUseLayout && pBgAsset && pTpl?.box);
+                  const pLabel = p.positionLabel.replace(/\s*#$/, '') || 'Slot';
+                  const isCurrentPanel = p.id === prop.id;
+
+                  return (
+                    <div
+                      key={p.id}
+                      className={`srm-compare-pane ${isCurrentPanel ? 'is-current' : ''}`}
+                      style={propertyStyle(p.color) as CSSProperties}
+                      onDragOver={(e) => {
+                        if (e.dataTransfer.types.includes('Files')) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                        }
+                      }}
+                      onDrop={(e) => {
+                        if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          void importInto(row.id, e.dataTransfer.files[0], p.id);
+                        }
+                      }}
+                    >
+                      <div className="srm-compare-pane-head">
+                        <div className="srm-compare-pane-title">
+                          <span className="prop-pill" style={propertyStyle(p.color) as CSSProperties}>
+                            {p.name}
+                            {pPos ? ` · ${pLabel} ${pPos}` : ''}
+                          </span>
+                          <span className={`prop-asset-badge ${pCustom ? 'is-custom' : ''}`}>
+                            {pCustom ? 'Separate Retouch' : 'Shared Photo'}
+                          </span>
+                          {pOutline.id !== 'none' && (
+                            <span className={`srm-outline-pill srm-outline-pill-${pOutline.id}`}>{pOutline.label}</span>
+                          )}
+                        </div>
+                        {!isCurrentPanel && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost"
+                            onClick={() => openFullScreen(row.id, p.id, 'compare')}
+                          >
+                            Edit {p.short}
+                          </button>
+                        )}
+                      </div>
+
+                      <div className={`srm-compare-pane-media lc-frame-outline-${pOutline.id}`}>
+                        {pHasLayout && pBgAsset && pTpl?.box ? (
+                          <CompositePageFrame
+                            bgAsset={pBgAsset}
+                            box={pTpl.box}
+                            layerMode={pTpl.layerMode}
+                            shotUrl={pUrl}
+                            shotAsset={pAsset}
+                            crop={pTrack.crop}
+                            highResBg
+                            className="srm-compare-comp"
+                          />
+                        ) : pUrl ? (
+                          <img src={pUrl} alt="" className="srm-compare-img" draggable={false} />
+                        ) : (
+                          <div className="srm-compare-empty muted small">No preview attached</div>
+                        )}
+                      </div>
+
+                      <div className="srm-compare-pane-foot">
+                        <span className="muted small srm-compare-fname" title={pElvis.name || pAsset?.fileName || ''}>
+                          {pElvis.assetId ? `Elvis: ${pElvis.name || pElvis.assetId}` : pAsset?.fileName || 'No file'}
+                        </span>
+                        <div className="srm-compare-pane-btns">
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => {
+                              compareUploadTargetRef.current = p.id;
+                              compareFileRef.current?.click();
+                            }}
+                            title={`Drop or choose a separate retouched file just for ${p.name}`}
+                          >
+                            <ImagePlus size={11} /> Replace {p.short}
+                          </button>
+                          {pCustom && (
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-ghost"
+                              onClick={() => clearTrackImage(row.id, p.id)}
+                              title={`Revert ${p.name} back to the shared shot preview`}
+                            >
+                              <RotateCcw size={11} /> Use Shared
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : stageMode === 'layout' && bgAsset && slotTemplate?.box ? (
               <div className="srm-layout-stage-inner">
                 <CompositePageFrame
                   bgAsset={bgAsset}
@@ -618,7 +824,11 @@ export function ShotReviewModal() {
             ) : (
               <div className="srm-no-photo">
                 <p>No photo attached yet</p>
-                <button type="button" className="btn btn-primary" onClick={() => fileRef.current?.click()}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => (isSharedShot ? propFileRef : sharedFileRef).current?.click()}
+                >
                   <ImagePlus size={14} /> Choose or drop a photo…
                 </button>
               </div>
@@ -627,35 +837,51 @@ export function ShotReviewModal() {
             {/* Resolution & hint footer pill on stage */}
             <div className="srm-stage-footer">
               <span className="srm-stage-meta">
-                {sourceBadge && <span>{sourceBadge}</span>}
-                {imageDims && (
+                {stageMode === 'compare' ? (
                   <span>
-                    {imageDims.width}×{imageDims.height}px
+                    {hasDistinctAssets
+                      ? `Showing separate retouched previews across ${sides.length} properties`
+                      : `All ${sides.length} properties currently share the same photo — drop onto any pane to assign a property-specific retouch`}
                   </span>
+                ) : (
+                  <>
+                    {sourceBadge && <span>{sourceBadge}</span>}
+                    {imageDims && (
+                      <span>
+                        {imageDims.width}×{imageDims.height}px
+                      </span>
+                    )}
+                    {isSharedShot && (
+                      <span>{isCustomPropAsset ? `${prop.name} retouch` : 'Shared photo'}</span>
+                    )}
+                    {stageMode === 'photo' && zoom > 1.01 && <span>{Math.round(zoom * 100)}% · drag to pan</span>}
+                  </>
                 )}
-                {stageMode === 'photo' && zoom > 1.01 && <span>{Math.round(zoom * 100)}% · drag to pan</span>}
               </span>
-              <span className="muted small">Space / Esc to close · ← → next/prev · drop photo to replace</span>
+              <span className="muted small">
+                {stageMode === 'compare'
+                  ? 'Drop a file onto any property pane to update just that property · Esc to close'
+                  : `Space / Esc to close · ← → next/prev · drop photo to replace${isSharedShot ? ` (${prop.short} only)` : ''}`}
+              </span>
             </div>
           </div>
 
           {/* Right Panel: Every Option Editable Right Here */}
           <aside className="srm-panel">
-            {sides.length > 1 && (
+            {isSharedShot && (
               <div className="srm-prop-switcher">
-                {properties
-                  .filter((p) => sides.includes(p.id))
-                  .map((p) => (
-                    <button
-                      key={p.id}
-                      type="button"
-                      className={`prop-toggle ${p.id === prop.id ? 'prop-toggle-on' : ''}`}
-                      style={propertyStyle(p.color) as CSSProperties}
-                      onClick={() => openFullScreen(row.id, p.id)}
-                    >
-                      {p.name}
-                    </button>
-                  ))}
+                {activePropDefs.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className={`prop-toggle ${p.id === prop.id ? 'prop-toggle-on' : ''}`}
+                    style={propertyStyle(p.color) as CSSProperties}
+                    onClick={() => openFullScreen(row.id, p.id, stageMode)}
+                  >
+                    {p.name}
+                    {hasCustomPropertyAsset(row, p.id) ? ' ★' : ''}
+                  </button>
+                ))}
               </div>
             )}
 
@@ -797,7 +1023,6 @@ export function ShotReviewModal() {
                 <span className="muted small">{sideStatusLabel(row, prop.id)}</span>
               </div>
 
-              {/* Primary Highlight Actions: QC OK, QC Reject, Final OK, Disapprove */}
               <div className="srm-decision-grid">
                 <button
                   type="button"
@@ -831,7 +1056,6 @@ export function ShotReviewModal() {
                 </button>
               </div>
 
-              {/* Full Pipeline Step Row */}
               <div className="srm-stage-row">
                 {renderStageButton(1, 'retouched', 'Retouched')}
                 {!isLongshot ? (
@@ -859,7 +1083,7 @@ export function ShotReviewModal() {
               {track.officeReject && <OfficeRejectDetailPanel row={row} side={prop.id} variant="inspector" />}
             </section>
 
-            {/* Runs In Properties */}
+            {/* Runs In Properties + Add New Property */}
             <div className="field-label">
               <span>Runs in</span>
               <div className="runs-in">
@@ -879,10 +1103,13 @@ export function ShotReviewModal() {
                     </button>
                   );
                 })}
+                <button type="button" className="link-btn small" onClick={openProperties}>
+                  + Property…
+                </button>
               </div>
             </div>
 
-            <ElvisLink row={row} />
+            <ElvisLink row={row} side={prop.id} />
 
             <section className="inspector-section">
               <h3>Comments &amp; concerns</h3>
@@ -905,9 +1132,40 @@ export function ShotReviewModal() {
               >
                 <Bell size={12} /> Notify Exec
               </button>
-              <button type="button" className="btn btn-sm" onClick={() => fileRef.current?.click()}>
-                <ImagePlus size={12} /> {displayUrl ? 'Replace' : 'Add Photo'}
-              </button>
+              {isSharedShot ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => propFileRef.current?.click()}
+                    title={`Attach or replace a separate retouched preview specifically for ${prop.name}`}
+                  >
+                    <ImagePlus size={12} /> {prop.short} Photo
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => sharedFileRef.current?.click()}
+                    title="Replace the base shared photo used by properties without a custom override"
+                  >
+                    Shared Photo
+                  </button>
+                  {isCustomPropAsset && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      onClick={() => clearTrackImage(row.id, prop.id)}
+                      title={`Revert ${prop.name} to use the shared shot photo`}
+                    >
+                      <RotateCcw size={12} /> Use Shared
+                    </button>
+                  )}
+                </>
+              ) : (
+                <button type="button" className="btn btn-sm" onClick={() => sharedFileRef.current?.click()}>
+                  <ImagePlus size={12} /> {displayUrl ? 'Replace' : 'Add Photo'}
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-sm btn-danger"
@@ -923,12 +1181,22 @@ export function ShotReviewModal() {
                 <Trash2 size={12} /> Delete
               </button>
               <input
-                ref={fileRef}
+                ref={sharedFileRef}
                 type="file"
                 accept="image/*"
                 hidden
                 onChange={(e) => {
-                  void importInto(row.id, e.target.files?.[0]);
+                  void importInto(row.id, e.target.files?.[0], null);
+                  e.target.value = '';
+                }}
+              />
+              <input
+                ref={propFileRef}
+                type="file"
+                accept="image/*"
+                hidden
+                onChange={(e) => {
+                  void importInto(row.id, e.target.files?.[0], prop.id);
                   e.target.value = '';
                 }}
               />

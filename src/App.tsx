@@ -392,10 +392,10 @@ export default function App() {
       {elvisOpen && <ElvisPanel onClose={() => setElvisOpen(false)} />}
       {identityOpen && <IdentityDialog required={!getIdentity()} onDone={() => setIdentityOpen(false)} />}
       {shortcutsOpen && <ShortcutHelp onClose={() => setShortcutsOpen(false)} />}
-      {propertiesOpen && <PropertiesDialog onClose={closeProperties} />}
       {fullScreenTarget && <ShotReviewModal />}
       {qcMarkupTarget && <QcMarkupModal />}
       <ImportPhotosModal />
+      {propertiesOpen && <PropertiesDialog onClose={closeProperties} />}
       <ExecutiveNotificationsHost />
       <RetoucherDatalist />
       <Toasts />

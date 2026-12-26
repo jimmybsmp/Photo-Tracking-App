@@ -106,12 +106,17 @@ export function useFileImport() {
     [],
   );
 
-  /** Replace one shot's photo. */
+  /** Replace one shot's shared photo, or its property-specific retouch when `side` is passed. */
   const importInto = useCallback(
-    async (rowId: string, file: File | undefined) => {
+    async (rowId: string, file: File | undefined, side?: string | null) => {
       if (!file || (!file.type.startsWith('image/') && !/\.(jpe?g|png|webp|gif|bmp|avif)$/i.test(file.name))) return;
       try {
-        assignImage(rowId, await importImageFile(file, useTrackerStore.getState().doc.assets));
+        const asset = await importImageFile(file, useTrackerStore.getState().doc.assets);
+        assignImage(rowId, asset, side);
+        if (side) {
+          const propName = useTrackerStore.getState().doc.properties[side]?.name ?? side;
+          toast(`Updated preview for ${propName} only (${file.name})`, 'good', 2800);
+        }
       } catch {
         toast(`Couldn't read ${file.name}`, 'bad');
       }

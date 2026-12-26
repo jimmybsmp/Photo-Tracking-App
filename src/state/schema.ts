@@ -260,6 +260,14 @@ export interface Track extends Placement {
   rejectHistory: RejectRoundEntry[];
   /** How the photo is framed on the Layout page here; null shows the whole frame. */
   crop: Crop | null;
+  /** Optional property-specific retouched image hash override (empty = use shared row.imageHash). */
+  imageHash: string;
+  /** Optional property-specific Elvis asset id override (empty = use shared row.elvisAssetId). */
+  elvisAssetId: string;
+  /** Optional property-specific Elvis filename override. */
+  elvisName: string;
+  /** Optional property-specific Elvis folder path override. */
+  elvisPath: string;
 }
 
 /**
@@ -307,6 +315,10 @@ export const emptyTrack = (): Track => ({
   officeRejectNotes: '',
   rejectHistory: [],
   crop: null,
+  imageHash: '',
+  elvisAssetId: '',
+  elvisName: '',
+  elvisPath: '',
 });
 
 /* ------------------------------------------------------------------ *
@@ -418,6 +430,10 @@ export const TRACK_FIELD_PATHS = [
   'officeRejectNotes',
   'rejectHistory',
   'crop',
+  'imageHash',
+  'elvisAssetId',
+  'elvisName',
+  'elvisPath',
   ...PIPELINE_STAGES.map((stage) => `pipeline.${stage}` as const),
 ] as const;
 export type TrackFieldPath = (typeof TRACK_FIELD_PATHS)[number];
@@ -609,6 +625,10 @@ export function normalizeRow(raw: unknown, fallbackId?: string): ShotRow {
       officeRejectNotes: String(src.officeRejectNotes ?? ''),
       rejectHistory: normalizeRejectHistory(src.rejectHistory),
       crop: normalizeCrop(src.crop),
+      imageHash: typeof src.imageHash === 'string' ? src.imageHash.trim() : '',
+      elvisAssetId: String(src.elvisAssetId ?? ''),
+      elvisName: String(src.elvisName ?? ''),
+      elvisPath: String(src.elvisPath ?? ''),
       position: String(src.position ?? ''),
       selectType: src.selectType === 'alt' ? 'alt' : 'main',
       retoucher: String(src.retoucher ?? ''),
@@ -1308,8 +1328,10 @@ export function pruneUnusedAssets(doc: TrackerDocument): TrackerDocument {
     if (!row) continue;
     if (row.imageHash) used.add(row.imageHash);
     for (const side in row.tracks) {
-      const refHash = row.tracks[side]?.qcRejectRefHash;
-      if (refHash) used.add(refHash);
+      const t = row.tracks[side];
+      if (!t) continue;
+      if (t.imageHash) used.add(t.imageHash);
+      if (t.qcRejectRefHash) used.add(t.qcRejectRefHash);
     }
   }
   for (const tpl of Object.values(doc.slotTemplates ?? {})) {
@@ -1320,6 +1342,47 @@ export function pruneUnusedAssets(doc: TrackerDocument): TrackerDocument {
   const assets: TrackerDocument['assets'] = {};
   for (const k of keys) if (used.has(k)) assets[k] = doc.assets[k];
   return { ...doc, assets };
+}
+
+/** Resolve the effective image hash for a shot on a specific property (falling back to shared row.imageHash). */
+export function effectiveImageHash(row: ShotRow, side?: Side | null): string | null {
+  if (side) {
+    const override = trackOf(row, side).imageHash;
+    if (override) return override;
+  }
+  return row.imageHash;
+}
+
+/** Resolve the effective WoodWing Elvis asset link for a shot on a specific property (falling back to shared row link). */
+export function effectiveElvisAsset(
+  row: ShotRow,
+  side?: Side | null,
+): { assetId: string; name: string; path: string; isOverride: boolean } {
+  if (side) {
+    const t = trackOf(row, side);
+    if (t.elvisAssetId) {
+      return { assetId: t.elvisAssetId, name: t.elvisName, path: t.elvisPath, isOverride: true };
+    }
+  }
+  return { assetId: row.elvisAssetId, name: row.elvisName, path: row.elvisPath, isOverride: false };
+}
+
+/** True when this property track holds its own separate retouched photo or Elvis link override. */
+export function hasCustomPropertyAsset(row: ShotRow, side: Side): boolean {
+  const t = trackOf(row, side);
+  return Boolean(t.imageHash || t.elvisAssetId);
+}
+
+/** True when a shot running in 2+ properties has different image/Elvis versions across those properties. */
+export function hasDistinctPropertyAssets(row: ShotRow, sides: Side[]): boolean {
+  if (sides.length < 2) return false;
+  const sigs = new Set<string>();
+  for (const s of sides) {
+    const h = effectiveImageHash(row, s) ?? '';
+    const elvis = effectiveElvisAsset(row, s).assetId;
+    sigs.add(`${h}|${elvis}`);
+  }
+  return sigs.size > 1;
 }
 
 /** Rough total bytes of everything the document is currently holding. */

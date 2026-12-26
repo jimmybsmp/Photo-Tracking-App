@@ -99,8 +99,9 @@ export function buildDelta(doc: TrackerDocument, since: number): DeltaFile {
     rows[id] = withLegacyFields(row);
     if (row.imageHash) assetHashes.add(row.imageHash);
     for (const side in row.tracks) {
-      const refHash = row.tracks[side]?.qcRejectRefHash;
-      if (refHash) assetHashes.add(refHash);
+      const t = row.tracks[side];
+      if (t?.imageHash) assetHashes.add(t.imageHash);
+      if (t?.qcRejectRefHash) assetHashes.add(t.qcRejectRefHash);
     }
   }
 

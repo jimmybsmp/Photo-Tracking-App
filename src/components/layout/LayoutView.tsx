@@ -10,11 +10,15 @@ import {
 } from 'react';
 import {
   Bell,
+  Columns2,
   Crop as CropIcon,
   ImagePlus,
   LayoutTemplate,
   Maximize2,
   PenTool,
+  Plus,
+  RotateCcw,
+  Search,
   Trash2,
   X,
 } from 'lucide-react';
@@ -31,13 +35,19 @@ import { propertyStyle } from '@/state/properties';
 import {
   MAX_CROP_ZOOM,
   STAGE_LABELS,
+  effectiveElvisAsset,
+  effectiveImageHash,
+  hasCustomPropertyAsset,
+  hasDistinctPropertyAssets,
   slotTemplateKey,
   stagePath,
   trackOf,
   trackPath,
+  type AssetMeta,
   type Crop,
   type PipelineStage,
   type PropertyDef,
+  type ShotRow,
   type ShotType,
   type SlotTemplateLayerMode,
 } from '@/state/schema';
@@ -58,13 +68,15 @@ import {
  * The Layout workspace — the main default view of PhotoTrack.
  *
  * One property at a time, slot by slot (Spread 1, Slide 2, …):
- * - Left column: Spread/Slide label + Page Layout Preview with a user-defined
- *   replaceable photo box so every Select and Alt previews inside the real page.
- * - Middle: Main Select card(s) with bold color outlines for QC OK, Final OK,
- *   and Rejects.
- * - Right: Alt Shots row with "+ Add Alt" as the sole way to add an Alt.
- * - Click any card to edit key options in-place right on the card (no sidebar),
- *   or press Spacebar for full-screen high-res review & full editing.
+ * - Property bar includes "+ Property" so users can add Photo Drill, extra Magazines, etc.
+ * - Built-in Layout Search finds shots by shot #, slide/spread #, notes, or retoucher
+ *   and highlights matches in other properties too.
+ * - Left column: Spread/Slide label + Page Layout Preview (BG layer or alpha PNG overlay)
+ *   with a user-defined replaceable photo box so every Select and Alt previews inside the real page.
+ * - Middle & Right: Main Select + Alt Shots ("+ Add Alt" on the slot line is the sole way to add Alts).
+ * - Shared shots across 2+ properties can hold separate retouched assets/Elvis links per property
+ *   while showing cross-property pills and a live Property Previews verification strip.
+ * - Click any card to edit in-place right on the card (no sidebar), or press Spacebar for full screen.
  */
 
 type Size = 's' | 'm' | 'l';
@@ -107,13 +119,45 @@ function usePref<T extends string>(key: string, fallback: T, allowed: readonly s
   return [value, set];
 }
 
+/** Check whether a shot in a given property matches a Layout search query (supports space-separated tokens). */
+export function matchesLayoutSearch(
+  row: ShotRow,
+  side: string,
+  assets: Record<string, AssetMeta>,
+  rawQuery: string,
+): boolean {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return true;
+  const track = trackOf(row, side);
+  const imgHash = effectiveImageHash(row, side);
+  const asset = imgHash ? assets[imgHash] : undefined;
+  const elvis = effectiveElvisAsset(row, side);
+  const haystack = [
+    row.shotNum,
+    row.elvisName,
+    elvis.name,
+    asset?.fileName ?? '',
+    track.position,
+    track.retoucher,
+    row.notes,
+    track.qcRejectNotes,
+    track.officeRejectNotes,
+  ]
+    .join(' ')
+    .toLowerCase();
+  const tokens = q.split(/\s+/).filter(Boolean);
+  return tokens.every((tok) => haystack.includes(tok));
+}
+
 export function LayoutView() {
   const doc = useTrackerStore((s) => s.doc);
   const retoucherFilter = useTrackerStore((s) => s.filters.retoucher);
   const setFilters = useTrackerStore((s) => s.setFilters);
   const activeRowId = useTrackerStore((s) => s.activeRowId);
+  const openRow = useTrackerStore((s) => s.openRow);
   const storeActivePropId = useUiStore((s) => s.activePropertyId);
   const focusedShot = useUiStore((s) => s.focusedShot);
+  const openProperties = useUiStore((s) => s.openProperties);
   const properties = useProperties();
   const identity = useIdentity();
   const retouchers = useRetouchers();
@@ -124,10 +168,12 @@ export function LayoutView() {
   const [shape, setShape] = usePref<Shape>('shape', 'landscape', Object.keys(SHAPES));
   const [cardMode, setCardMode] = usePref<CardRenderMode>('cardMode', 'layout', ['layout', 'photo']);
   const [outlineFilter, setOutlineFilter] = useState<OutlineFilter>('all');
+  const [searchQuery, setSearchQuery] = useState('');
   const [hoveredSlotRow, setHoveredSlotRow] = useState<Record<string, string | null>>({});
   const [dropSlotKey, setDropSlotKey] = useState<string | null>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
-  // Sync property selection if Overview, TopBar, or ImportPhotosModal switches activePropertyId.
+  // Sync property selection if Overview, TopBar, PropertiesDialog, or ImportPhotosModal switches activePropertyId.
   useEffect(() => {
     if (storeActivePropId && properties.some((p) => p.id === storeActivePropId) && storeActivePropId !== chosen) {
       setChosen(storeActivePropId);
@@ -142,6 +188,21 @@ export function LayoutView() {
       useUiStore.getState().setActivePropertyId(prop.id);
     }
   }, [prop?.id]);
+
+  // ⌘F / Ctrl+F focuses the Layout search box cleanly when no modal is open.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+        const ui = useUiStore.getState();
+        if (ui.fullScreenTarget || ui.qcMarkupTarget || ui.propertiesOpen || ui.pendingPhotoImport) return;
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   // Clear local slot drop highlight reliably on any drop or dragend anywhere in the window.
   useEffect(() => {
@@ -188,12 +249,17 @@ export function LayoutView() {
     return counts;
   }, [allSlots, doc.rows, prop]);
 
-  // Apply outline filter if active
+  // Apply outline filter AND Layout shot search query
+  const trimmedSearch = searchQuery.trim();
   const slots = useMemo(() => {
-    if (!prop || outlineFilter === 'all') return allSlots;
+    if (!prop) return [];
+    if (outlineFilter === 'all' && !trimmedSearch) return allSlots;
     const match = (id: string) => {
       const r = doc.rows[id];
-      return r ? shotOutlineStatus(r, prop.id).id === outlineFilter : false;
+      if (!r) return false;
+      if (outlineFilter !== 'all' && shotOutlineStatus(r, prop.id).id !== outlineFilter) return false;
+      if (trimmedSearch && !matchesLayoutSearch(r, prop.id, doc.assets, trimmedSearch)) return false;
+      return true;
     };
     return allSlots
       .map((sl) => ({
@@ -202,7 +268,24 @@ export function LayoutView() {
         alts: sl.alts.filter(match),
       }))
       .filter((sl) => sl.mains.length > 0 || sl.alts.length > 0);
-  }, [allSlots, doc.rows, prop, outlineFilter]);
+  }, [allSlots, doc.rows, doc.assets, prop, outlineFilter, trimmedSearch]);
+
+  // When searching, also count matches in OTHER properties so users can jump straight to a shot on another tab
+  const otherPropertyMatches = useMemo(() => {
+    if (!trimmedSearch || !prop) return [];
+    const results: Array<{ prop: PropertyDef; count: number }> = [];
+    for (const other of properties) {
+      if (other.id === prop.id) continue;
+      let count = 0;
+      for (const id of doc.rowIds) {
+        const r = doc.rows[id];
+        if (!r || !r.tracks[other.id]?.on) continue;
+        if (matchesLayoutSearch(r, other.id, doc.assets, trimmedSearch)) count++;
+      }
+      if (count > 0) results.push({ prop: other, count });
+    }
+    return results;
+  }, [trimmedSearch, prop, properties, doc.rowIds, doc.rows, doc.assets]);
 
   // Check whether any slot in this property currently has a page layout template with a box
   const hasAnyTemplate = useMemo(() => {
@@ -214,7 +297,16 @@ export function LayoutView() {
     });
   }, [allSlots, doc.slotTemplates, doc.assets, prop]);
 
-  if (!prop) return <div className="empty-state">Add a property to lay out shots.</div>;
+  if (!prop) {
+    return (
+      <div className="empty-state">
+        <p className="muted">No active properties yet.</p>
+        <button type="button" className="btn btn-primary" onClick={openProperties}>
+          + Add Property
+        </button>
+      </div>
+    );
+  }
 
   const myStaffName = identity?.role === 'staff' ? identity.name.trim() : '';
   const isMyShotsActive =
@@ -235,6 +327,14 @@ export function LayoutView() {
     setOutlineFilter('all');
   };
 
+  const jumpToShotOnProperty = (targetPropId: string, targetRowId: string) => {
+    setChosen(targetPropId);
+    useUiStore.getState().setActivePropertyId(targetPropId);
+    useUiStore.getState().setFocusedShot({ rowId: targetRowId, side: targetPropId });
+    setOutlineFilter('all');
+    openRow(targetRowId);
+  };
+
   return (
     <div className="view-col">
       <div className="layout-bar no-print">
@@ -250,6 +350,50 @@ export function LayoutView() {
               {p.name}
             </button>
           ))}
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost layout-add-prop-btn"
+            onClick={openProperties}
+            title="Add or manage properties (e.g. Photo Drill, another Magazine, Website)"
+          >
+            <Plus size={12} strokeWidth={2.4} />
+            <span>Property</span>
+          </button>
+        </div>
+
+        {/* Fast Shot # / Slide / Notes Search on Layout */}
+        <div className={`layout-search-wrap ${trimmedSearch ? 'has-query' : ''}`}>
+          <Search size={13} className="layout-search-icon" aria-hidden="true" />
+          <input
+            ref={searchInputRef}
+            type="search"
+            className="field field-sm layout-search-input"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && searchQuery) {
+                e.stopPropagation();
+                setSearchQuery('');
+              }
+            }}
+            placeholder="Search shot #, slide…"
+            aria-label="Search shots in Layout"
+            title="Search by shot number, slide/spread, retoucher, or notes (⌘F)"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              className="layout-search-clear"
+              onClick={() => {
+                setSearchQuery('');
+                searchInputRef.current?.focus();
+              }}
+              title="Clear search"
+              aria-label="Clear search"
+            >
+              <X size={12} />
+            </button>
+          )}
         </div>
 
         {/* Status outline legend & quick filter */}
@@ -367,9 +511,9 @@ export function LayoutView() {
         </div>
 
         <span className="muted small">
-          {totalMains} sel · {totalAlts} alt · {placed.length}{' '}
-          {prop.positionLabel.replace(/\s*#$/, '').toLowerCase() || 'slot'}
-          {placed.length === 1 ? '' : 's'}
+          {trimmedSearch || outlineFilter !== 'all'
+            ? `${shownShots} of ${totalShots} shown`
+            : `${totalMains} sel · ${totalAlts} alt · ${placed.length} ${prop.positionLabel.replace(/\s*#$/, '').toLowerCase() || 'slot'}${placed.length === 1 ? '' : 's'}`}
         </span>
       </div>
 
@@ -387,6 +531,26 @@ export function LayoutView() {
               <span className="select-badge select-badge-alt">Alt Shots ({totalAlts})</span>
             </span>
           </header>
+
+          {/* Cross-property search hits banner */}
+          {trimmedSearch && otherPropertyMatches.length > 0 && (
+            <div className="layout-cross-search-bar no-print">
+              <span className="muted small">
+                Matches for <strong>“{trimmedSearch}”</strong> in other properties:
+              </span>
+              {otherPropertyMatches.map(({ prop: otherProp, count }) => (
+                <button
+                  key={otherProp.id}
+                  type="button"
+                  className="prop-toggle lc-mini-prop prop-toggle-on"
+                  style={propertyStyle(otherProp.color) as CSSProperties}
+                  onClick={() => selectProp(otherProp.id)}
+                >
+                  {otherProp.name} ({count})
+                </button>
+              ))}
+            </div>
+          )}
 
           {totalShots === 0 ? (
             <div className="muted center layout-empty">
@@ -412,10 +576,23 @@ export function LayoutView() {
           ) : shownShots === 0 ? (
             <div className="muted center layout-empty">
               <div className="layout-empty-filter">
-                <p>No shots in {prop.name} match that status filter.</p>
-                <button type="button" className="btn btn-sm" onClick={() => setOutlineFilter('all')}>
-                  Show all shots
-                </button>
+                <p>
+                  {trimmedSearch
+                    ? `No shots in ${prop.name} match “${trimmedSearch}”.`
+                    : `No shots in ${prop.name} match that status filter.`}
+                </p>
+                <div className="row-gap center">
+                  {trimmedSearch && (
+                    <button type="button" className="btn btn-sm" onClick={() => setSearchQuery('')}>
+                      Clear search
+                    </button>
+                  )}
+                  {outlineFilter !== 'all' && (
+                    <button type="button" className="btn btn-sm" onClick={() => setOutlineFilter('all')}>
+                      Show all statuses
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           ) : (
@@ -426,8 +603,6 @@ export function LayoutView() {
               const leadRowId = slot.mains[0] ?? slot.alts[0] ?? null;
               const slotRowIds = [...slot.mains, ...slot.alts];
 
-              // Determine which shot is currently previewed inside the left-side SlotPagePreview:
-              // hovered card > currently expanded/focused card in this slot > primary Main Select.
               const hoveredId = hoveredSlotRow[slotKey];
               const focusedInSlot =
                 (activeRowId && slotRowIds.includes(activeRowId) ? activeRowId : null) ??
@@ -533,6 +708,7 @@ export function LayoutView() {
                             slotBgAsset={slotBgAsset}
                             slotBox={slotTpl?.box ?? null}
                             slotLayerMode={slotTpl?.layerMode ?? 'background'}
+                            onJumpToProperty={jumpToShotOnProperty}
                             onHoverChange={(hovering) =>
                               setHoveredSlotRow((prev) => ({ ...prev, [slotKey]: hovering ? id : null }))
                             }
@@ -583,6 +759,7 @@ export function LayoutView() {
                             slotBgAsset={slotBgAsset}
                             slotBox={slotTpl?.box ?? null}
                             slotLayerMode={slotTpl?.layerMode ?? 'background'}
+                            onJumpToProperty={jumpToShotOnProperty}
                             onHoverChange={(hovering) =>
                               setHoveredSlotRow((prev) => ({ ...prev, [slotKey]: hovering ? id : null }))
                             }
@@ -618,6 +795,7 @@ function LayoutCardImpl({
   slotBgAsset,
   slotBox,
   slotLayerMode,
+  onJumpToProperty,
   onHoverChange,
 }: {
   rowId: string;
@@ -631,19 +809,22 @@ function LayoutCardImpl({
   slotMainIds: string[];
   existingPositions: string[];
   useComposite: boolean;
-  slotBgAsset?: ReturnType<typeof useTrackerStore.getState>['doc']['assets'][string];
+  slotBgAsset?: AssetMeta;
   slotBox: { x: number; y: number; w: number; h: number } | null;
   slotLayerMode: SlotTemplateLayerMode;
+  onJumpToProperty: (propId: string, rowId: string) => void;
   onHoverChange: (hovering: boolean) => void;
 }) {
   const row = useTrackerStore((s) => s.doc.rows[rowId]);
-  const asset = useTrackerStore((s) => (row?.imageHash ? s.doc.assets[row.imageHash] : undefined));
+  const allAssets = useTrackerStore((s) => s.doc.assets);
   const expanded = useTrackerStore((s) => s.activeRowId === rowId);
   const isFocused = useUiStore((s) => s.focusedShot?.rowId === rowId && s.focusedShot?.side === prop.id);
+  const openProperties = useUiStore((s) => s.openProperties);
   const setField = useTrackerStore((s) => s.setField);
   const toggleStage = useTrackerStore((s) => s.toggleStage);
   const setQcDecision = useTrackerStore((s) => s.setQcDecision);
   const setQcReadyForRecheck = useTrackerStore((s) => s.setQcReadyForRecheck);
+  const clearTrackImage = useTrackerStore((s) => s.clearTrackImage);
   const moveRowAmongSiblings = useTrackerStore((s) => s.moveRowAmongSiblings);
   const reorderRow = useTrackerStore((s) => s.reorderRow);
   const openRow = useTrackerStore((s) => s.openRow);
@@ -663,10 +844,13 @@ function LayoutCardImpl({
   const cardRef = useRef<HTMLElement>(null);
   const frameRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
-  const replacePhotoRef = useRef<HTMLInputElement>(null);
+  const sharedPhotoRef = useRef<HTMLInputElement>(null);
+  const propPhotoRef = useRef<HTMLInputElement>(null);
   const live = useRef<Crop | null>(null);
   const drag = useRef<{ x: number; y: number; start: Crop } | null>(null);
 
+  const effectiveHash = row ? effectiveImageHash(row, prop.id) : null;
+  const asset = effectiveHash ? allAssets[effectiveHash] : undefined;
   const saved = row ? trackOf(row, prop.id).crop : null;
   const savedPos = row ? trackOf(row, prop.id).position : '';
   const [posDraft, setPosDraft] = useState(savedPos);
@@ -739,8 +923,13 @@ function LayoutCardImpl({
   const isFinalOk = track.pipeline.approved && !track.officeReject && !track.qcReject;
   const myStaffName = identity?.role === 'staff' ? identity.name.trim() : '';
   const sides = activeSides(row, properties);
+  const isSharedShot = sides.length > 1;
+  const otherProps = properties.filter((p) => p.id !== side && sides.includes(p.id));
+  const isCustomPropAsset = hasCustomPropertyAsset(row, side);
+  const hasDistinctAssets = hasDistinctPropertyAssets(row, sides);
+  const effectiveElvis = effectiveElvisAsset(row, side);
 
-  const cardWidth = expanded ? Math.max(width, 355) : width;
+  const cardWidth = expanded ? Math.max(width, 365) : width;
   const height = Math.round(cardWidth / ratio);
   const place = (c: Crop | null) => (natural ? placement(c, cardWidth, height, natural.w, natural.h) : null);
 
@@ -785,12 +974,11 @@ function LayoutCardImpl({
     if (live.current) commit(live.current);
   };
 
-  const label = row.shotNum || row.elvisName || 'Untitled';
+  const label = row.shotNum || effectiveElvis.name || row.elvisName || 'Untitled';
   const notes = row.notes.trim();
   const canMoveLeft = siblingIndex > 0;
   const canMoveRight = siblingIndex < siblingIds.length - 1;
 
-  // Promote an Alt to Main Select (if there is an existing single Main Select in this slot, cleanly swap roles!)
   const toggleRole = () => {
     if (kind === 'alt' && slotMainIds.length === 1) {
       setField(slotMainIds[0], trackPath(prop.id, 'selectType'), 'alt');
@@ -813,13 +1001,11 @@ function LayoutCardImpl({
     openRow(expanded ? null : rowId);
   };
 
-  const handleOpenFullScreen = () => {
+  const handleOpenFullScreen = (mode?: 'photo' | 'layout' | 'compare') => {
     useUiStore.getState().setFocusedShot({ rowId, side });
-    useUiStore.getState().openFullScreen(rowId, side);
+    useUiStore.getState().openFullScreen(rowId, side, mode);
   };
 
-  // Drag-and-drop card reordering (Alts & Select/Alt swap within the same slot).
-  // Only draggable from the image frame when NOT cropping and NOT expanded so editor text fields stay smooth.
   const onFrameDragStart = (e: ReactDragEvent<HTMLElement>) => {
     if (cropEditing || expanded) {
       e.preventDefault();
@@ -868,7 +1054,8 @@ function LayoutCardImpl({
       e.stopPropagation();
       setDragTarget(null);
       setFileDropOver(false);
-      void importInto(rowId, e.dataTransfer.files[0]);
+      // On a shared shot (2+ properties), dropping onto this property's card sets this property's retouch only!
+      void importInto(rowId, e.dataTransfer.files[0], isSharedShot ? side : null);
       return;
     }
     e.preventDefault();
@@ -966,7 +1153,9 @@ function LayoutCardImpl({
         title={
           cropEditing
             ? 'Drag to move · scroll to zoom'
-            : 'Click to edit in-place · Press Space for full screen · Drop photo to replace'
+            : isSharedShot
+              ? `Click to edit in-place · Drop photo to update ${prop.name} preview only · Press Space for full screen`
+              : 'Click to edit in-place · Press Space for full screen · Drop photo to replace'
         }
       >
         {useComposite && slotBgAsset && slotBox ? (
@@ -1019,6 +1208,16 @@ function LayoutCardImpl({
               : 'ALT'}
         </span>
 
+        {/* Custom property retouch badge (bottom-left) */}
+        {isSharedShot && isCustomPropAsset && (
+          <span
+            className="lc-custom-asset-pill"
+            title={`This shot uses a separate retouched asset for ${prop.name} (${effectiveElvis.name || asset?.fileName || 'custom'})`}
+          >
+            {prop.short} Retouch
+          </span>
+        )}
+
         {/* Unmistakable Status Outline Badge (top-right) */}
         {outline.id !== 'none' && (
           <span className={`lc-outline-badge lc-outline-badge-${outline.id}`}>
@@ -1028,7 +1227,9 @@ function LayoutCardImpl({
 
         {/* File Drop Hint Overlay */}
         {fileDropOver && (
-          <div className="lc-drop-hint no-print">Drop to replace photo</div>
+          <div className="lc-drop-hint no-print">
+            {isSharedShot ? `Drop to set ${prop.name} preview only` : 'Drop to replace photo'}
+          </div>
         )}
 
         {/* Clean Hover Actions (NO "+ Alt" here — "+ Add Alt" on the slot line is the sole way to add Alts!) */}
@@ -1056,10 +1257,20 @@ function LayoutCardImpl({
                 </button>
               </>
             )}
+            {isSharedShot && (
+              <button
+                type="button"
+                className="lc-action-btn"
+                onClick={() => handleOpenFullScreen('compare')}
+                title="Verify previews side-by-side across all properties this shot runs in"
+              >
+                <Columns2 size={11} /> Verify
+              </button>
+            )}
             <button
               type="button"
               className="lc-action-btn"
-              onClick={handleOpenFullScreen}
+              onClick={() => handleOpenFullScreen()}
               title="Open full-screen review & edit (Space)"
             >
               <Maximize2 size={11} />
@@ -1142,6 +1353,41 @@ function LayoutCardImpl({
               </button>
             )}
           </div>
+
+          {/* Cross-property indicator so everyone sees it's the same shot across tabs & whether it has separate assets */}
+          {isSharedShot && (
+            <div className="lc-shared-row" onClick={(e) => e.stopPropagation()}>
+              <span className="lc-shared-label">Same shot:</span>
+              {otherProps.map((op) => {
+                const opTrack = trackOf(row, op.id);
+                const opPos = opTrack.position.trim();
+                return (
+                  <button
+                    key={op.id}
+                    type="button"
+                    className="lc-shared-pill"
+                    style={propertyStyle(op.color) as CSSProperties}
+                    onClick={() => onJumpToProperty(op.id, rowId)}
+                    title={`Jump to this same shot on ${op.name}${opPos ? ` (${op.positionLabel.replace(/\s*#$/, '')} ${opPos})` : ''}`}
+                  >
+                    {op.short}
+                    {opPos ? ` ${opPos}` : ''}
+                  </button>
+                );
+              })}
+              {hasDistinctAssets && (
+                <button
+                  type="button"
+                  className="lc-distinct-pill no-print"
+                  onClick={() => handleOpenFullScreen('compare')}
+                  title="This shot has separate retouched assets across properties — click to verify both side-by-side"
+                >
+                  <Columns2 size={10} /> {sides.length} Versions
+                </button>
+              )}
+            </div>
+          )}
+
           {notes && <p className="lc-notes">{notes}</p>}
           <div className="lc-compact-meta muted small">
             <span>{sideStatusLabel(row, side)}</span>
@@ -1154,10 +1400,20 @@ function LayoutCardImpl({
           <div className="lc-inline-head">
             <span className="lc-inline-title">Edit Shot</span>
             <div className="lc-inline-head-actions">
+              {isSharedShot && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => handleOpenFullScreen('compare')}
+                  title="Verify each property's preview side-by-side"
+                >
+                  <Columns2 size={12} /> Verify ({sides.length})
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-sm btn-ghost"
-                onClick={handleOpenFullScreen}
+                onClick={() => handleOpenFullScreen()}
                 title="Expand to full-screen studio (Space)"
               >
                 <Maximize2 size={12} /> Full Screen
@@ -1380,46 +1636,142 @@ function LayoutCardImpl({
             </div>
           )}
 
-          {/* Runs In Properties */}
-          {properties.length > 1 && (
-            <div className="lc-inline-runs">
-              <span className="muted small">Runs in:</span>
-              {properties.map((p) => {
-                const on = sides.includes(p.id);
-                return (
-                  <button
-                    key={p.id}
-                    type="button"
-                    className={`prop-toggle lc-mini-prop ${on ? 'prop-toggle-on' : ''}`}
-                    style={propertyStyle(p.color) as CSSProperties}
-                    aria-pressed={on}
-                    onClick={() => setField(rowId, trackPath(p.id, 'on'), !on)}
-                  >
-                    {on ? '✓ ' : ''}
-                    {p.short}
-                  </button>
-                );
-              })}
+          {/* Runs In Properties + "+ Property…" */}
+          <div className="lc-inline-runs">
+            <span className="muted small">Runs in:</span>
+            {properties.map((p) => {
+              const on = sides.includes(p.id);
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  className={`prop-toggle lc-mini-prop ${on ? 'prop-toggle-on' : ''}`}
+                  style={propertyStyle(p.color) as CSSProperties}
+                  aria-pressed={on}
+                  onClick={() => setField(rowId, trackPath(p.id, 'on'), !on)}
+                >
+                  {on ? '✓ ' : ''}
+                  {p.short}
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              className="link-btn small"
+              onClick={openProperties}
+              title="Add a new property (e.g. Photo Drill, another Magazine)"
+            >
+              + Property…
+            </button>
+          </div>
+
+          {/* Multi-Property Asset Verification Strip (Same Shot Across 2+ Properties) */}
+          {isSharedShot && (
+            <div className="lc-prop-versions">
+              <div className="lc-prop-versions-head">
+                <span>Property Previews (Same Shot)</span>
+                <button
+                  type="button"
+                  className="link-btn small"
+                  onClick={() => handleOpenFullScreen('compare')}
+                >
+                  Verify Side-by-Side
+                </button>
+              </div>
+              <div className="lc-prop-versions-grid">
+                {properties
+                  .filter((p) => sides.includes(p.id))
+                  .map((p) => {
+                    const pHash = effectiveImageHash(row, p.id);
+                    const pAsset = pHash ? allAssets[pHash] : undefined;
+                    const pElvis = effectiveElvisAsset(row, p.id);
+                    const pCustom = hasCustomPropertyAsset(row, p.id);
+                    const pPos = trackOf(row, p.id).position.trim();
+                    const isHere = p.id === side;
+                    return (
+                      <div
+                        key={p.id}
+                        className={`lc-prop-ver-item ${isHere ? 'is-current' : ''}`}
+                        style={propertyStyle(p.color) as CSSProperties}
+                        onClick={() => (!isHere ? onJumpToProperty(p.id, rowId) : handleOpenFullScreen('compare'))}
+                        title={
+                          isHere
+                            ? `${p.name} preview (${pCustom ? 'separate retouch' : 'shared'}) — click to compare side-by-side`
+                            : `Click to jump to ${p.name} tab for this shot`
+                        }
+                      >
+                        {pAsset?.thumbUrl ? (
+                          <img src={pAsset.thumbUrl} alt="" className="lc-prop-ver-thumb" />
+                        ) : (
+                          <span className="lc-prop-ver-thumb lc-prop-ver-empty" />
+                        )}
+                        <div className="lc-prop-ver-meta">
+                          <div className="lc-prop-ver-top">
+                            <strong>{p.short}</strong>
+                            {pPos && <span className="muted">{pPos}</span>}
+                            <span className={`prop-asset-badge ${pCustom ? 'is-custom' : ''}`}>
+                              {pCustom ? 'Custom' : 'Shared'}
+                            </span>
+                          </div>
+                          <span className="muted lc-prop-ver-file" title={pElvis.name || pAsset?.fileName || ''}>
+                            {pElvis.name || pAsset?.fileName || 'No photo'}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+              </div>
             </div>
           )}
 
-          {/* Optional Elvis Link Drawer */}
+          {/* Optional Elvis Link Drawer (property-aware when shared!) */}
           {showElvisInline && (
             <div className="lc-inline-elvis">
-              <ElvisLink row={row} />
+              <ElvisLink row={row} side={side} />
             </div>
           )}
 
           {/* Footer Action Row */}
           <div className="lc-inline-foot">
-            <button
-              type="button"
-              className="btn btn-sm btn-ghost"
-              onClick={() => replacePhotoRef.current?.click()}
-              title="Choose or replace this shot's photo"
-            >
-              <ImagePlus size={12} /> Photo
-            </button>
+            {isSharedShot ? (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost lc-prop-photo-btn"
+                  onClick={() => propPhotoRef.current?.click()}
+                  title={`Upload a separate retouched file just for ${prop.name} (other properties keep their own preview)`}
+                >
+                  <ImagePlus size={12} /> {prop.short} Photo
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => sharedPhotoRef.current?.click()}
+                  title="Replace the base shared photo for all properties without a custom asset"
+                >
+                  Shared
+                </button>
+                {isCustomPropAsset && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => clearTrackImage(rowId, side)}
+                    title={`Revert ${prop.name} back to the shared shot photo`}
+                  >
+                    <RotateCcw size={11} /> Reset
+                  </button>
+                )}
+              </>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={() => sharedPhotoRef.current?.click()}
+                title="Choose or replace this shot's photo"
+              >
+                <ImagePlus size={12} /> Photo
+              </button>
+            )}
             {url && (
               <button
                 type="button"
@@ -1444,11 +1796,11 @@ function LayoutCardImpl({
             </button>
             <button
               type="button"
-              className={`btn btn-sm btn-ghost ${row.elvisAssetId ? 'lc-elvis-linked-btn' : ''}`}
+              className={`btn btn-sm btn-ghost ${effectiveElvis.assetId ? 'lc-elvis-linked-btn' : ''}`}
               onClick={() => setShowElvisInline((v) => !v)}
               title="Link or inspect WoodWing Elvis asset"
             >
-              {row.elvisAssetId ? 'Elvis ✓' : 'Elvis'}
+              {effectiveElvis.assetId ? (effectiveElvis.isOverride ? `Elvis ${prop.short} ✓` : 'Elvis ✓') : 'Elvis'}
             </button>
             <span className="spacer" />
             <button
@@ -1462,12 +1814,22 @@ function LayoutCardImpl({
               <Trash2 size={12} />
             </button>
             <input
-              ref={replacePhotoRef}
+              ref={sharedPhotoRef}
               type="file"
               accept="image/*"
               hidden
               onChange={(e) => {
-                void importInto(rowId, e.target.files?.[0]);
+                void importInto(rowId, e.target.files?.[0], null);
+                e.target.value = '';
+              }}
+            />
+            <input
+              ref={propPhotoRef}
+              type="file"
+              accept="image/*"
+              hidden
+              onChange={(e) => {
+                void importInto(rowId, e.target.files?.[0], side);
                 e.target.value = '';
               }}
             />

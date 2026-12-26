@@ -6,7 +6,23 @@
  *
  * Run with `npm run test:logic` (bundled by scripts/test-logic.mjs).
  */
-import { SCHEMA_VERSION, defaultProperties, emptyDocument, migrate, pruneUnusedAssets, slotTemplateKey, trackOf, withLegacyFields, type AssetMeta, type ShotRow, type TrackerDocument } from '@/state/schema';
+import {
+  SCHEMA_VERSION,
+  defaultProperties,
+  effectiveElvisAsset,
+  effectiveImageHash,
+  emptyDocument,
+  hasCustomPropertyAsset,
+  hasDistinctPropertyAssets,
+  migrate,
+  pruneUnusedAssets,
+  slotTemplateKey,
+  trackOf,
+  withLegacyFields,
+  type AssetMeta,
+  type ShotRow,
+  type TrackerDocument,
+} from '@/state/schema';
 import { propertyList } from '@/state/properties';
 import {
   activeSides,
@@ -33,7 +49,13 @@ import { startHistory, undo } from '@/state/history';
 import { getIdentity, setIdentity } from '@/lib/identity';
 import { buildDelta, mergeDelta } from '@/lib/delta';
 import { normalizeElvisConfig, type ElvisConfig } from '@/lib/elvis/types';
-import { highResPreviewCandidates } from '@/lib/elvis/link';
+import {
+  applyPreviews,
+  highResPreviewCandidates,
+  linkRow,
+  linkedAssetIds,
+  unlinkRow,
+} from '@/lib/elvis/link';
 import {
   buildOpticPlanStatusExport,
   mergeOpticPlanPackage,
@@ -42,6 +64,7 @@ import {
 import { io, linkShot, lookupAsset, shareProject, syncNow, unlinkShot, useSyncStore } from '@/lib/elvis/autoSync';
 import { mergePhotos, mergeShared, photosPayload, sharedPayload } from '@/lib/elvis/sharedFile';
 import { shotOutlineStatus } from '@/components/layout/SlotPagePreview';
+import { matchesLayoutSearch } from '@/components/layout/LayoutView';
 import { packDelta, unpackDelta } from '@/lib/projectFiles';
 import {
   analyzeDocument,
@@ -1279,6 +1302,7 @@ async function main() {
 
     // Flipping layerMode back to 'background' also propagates via delta merge
     const beforeFlip = useTrackerStore.getState().doc;
+    await tick();
     store.setSlotTemplate('mag', '3', { layerMode: 'background' });
     const afterFlip = useTrackerStore.getState().doc;
     const flipMerged = mergeDelta(beforeFlip, buildDelta(afterFlip, beforeFlip));
@@ -1290,6 +1314,7 @@ async function main() {
     );
 
     // Switch back to overlay and verify Elvis sharedFile sync
+    await tick();
     store.setSlotTemplate('mag', '3', { layerMode: 'overlay' });
     const overlayDoc = useTrackerStore.getState().doc;
     const sp = sharedPayload(overlayDoc);
@@ -1307,12 +1332,190 @@ async function main() {
     );
 
     // Clearing a slot template prunes the orphaned page mockup asset cleanly
+    await tick();
     store.setSlotTemplate('mag', '3', { clear: true });
     const clearedDoc = useTrackerStore.getState().doc;
     check(
       'clearing a slot template prunes its unused background/overlay image asset',
       clearedDoc.slotTemplates[tKey]?.imageHash === '' && !clearedDoc.assets[pageAsset.hash],
       clearedDoc.slotTemplates[tKey],
+    );
+  }
+
+  // Custom properties ("Photo Drill"), Layout Search, and 2+ Separate Retouched Assets for the Same Shot across Properties
+  console.log('\nCustom properties, Layout search & per-property retouched assets on shared shots');
+  {
+    setIdentity({ name: 'Jimmy Admin', role: 'admin' });
+    const s = useTrackerStore.getState();
+    s.newProject();
+
+    // 1. Add a new property ("Photo Drill") and verify it behaves identically to built-in properties
+    const drillId = s.addProperty('Photo Drill');
+    const drillProp = useTrackerStore.getState().doc.properties[drillId];
+    check(
+      'addProperty creates a new custom property (Photo Drill) ready for Layout tabs',
+      Boolean(drillId && drillProp && drillProp.name === 'Photo Drill' && !drillProp.archived),
+      drillProp,
+    );
+
+    // 2. Add a shared shot running in Magazine (Spread 4) AND Press release (Slide 2)
+    const prBaseAsset = fakeAsset('02C3001_PR_cropped.jpg', new Uint8Array([1, 2, 3, 4]));
+    const magRetouchAsset = fakeAsset('02C3001_MAG_clothing_work.jpg', new Uint8Array([5, 6, 7, 8, 9]));
+    const drillOnlyAsset = fakeAsset('02C4099_drill.jpg', new Uint8Array([10, 20, 30]));
+
+    const [sharedRowId] = s.addRowsFromAssets([prBaseAsset], {
+      propIds: ['mag', 'pr'],
+      position: '4',
+      shotNums: ['02C3001'],
+    });
+    s.setField(sharedRowId, 'pr.position', '2');
+    s.setField(sharedRowId, 'mag.retoucher', 'Elena');
+    s.setField(sharedRowId, 'notes', 'Extra jacket smoothing on Magazine spread');
+
+    const [drillRowId] = s.addRowsFromAssets([drillOnlyAsset], {
+      propIds: [drillId],
+      position: '1',
+      shotNums: ['02C4099'],
+    });
+
+    // Attach a Magazine-specific retouched asset to the SAME shot row
+    const beforeCustom = useTrackerStore.getState().doc;
+    await tick();
+    s.assignImage(sharedRowId, magRetouchAsset, 'mag');
+    const afterCustom = useTrackerStore.getState().doc;
+    const sharedRow = afterCustom.rows[sharedRowId];
+
+    check(
+      'assignImage(rowId, asset, "mag") keeps ONE shared ShotRow while giving Magazine and Press release distinct previews',
+      afterCustom.rowIds.length === 2 &&
+        effectiveImageHash(sharedRow, 'mag') === magRetouchAsset.hash &&
+        effectiveImageHash(sharedRow, 'pr') === prBaseAsset.hash &&
+        hasCustomPropertyAsset(sharedRow, 'mag') === true &&
+        hasCustomPropertyAsset(sharedRow, 'pr') === false &&
+        hasDistinctPropertyAssets(sharedRow, ['mag', 'pr']) === true &&
+        Boolean(pruneUnusedAssets(afterCustom).assets[magRetouchAsset.hash]) &&
+        Boolean(pruneUnusedAssets(afterCustom).assets[prBaseAsset.hash]),
+      {
+        magHash: effectiveImageHash(sharedRow, 'mag'),
+        prHash: effectiveImageHash(sharedRow, 'pr'),
+      },
+    );
+
+    // 3. Layout search matches shot #, slide/spread #, retoucher, notes, and property-specific filename
+    check(
+      'matchesLayoutSearch finds shot by shot number, position, retoucher, notes, and property-specific asset filename',
+      matchesLayoutSearch(sharedRow, 'mag', afterCustom.assets, '02C3001') &&
+        matchesLayoutSearch(sharedRow, 'mag', afterCustom.assets, '02c3001 elena') &&
+        matchesLayoutSearch(sharedRow, 'mag', afterCustom.assets, 'clothing_work') &&
+        !matchesLayoutSearch(sharedRow, 'pr', afterCustom.assets, 'clothing_work') &&
+        matchesLayoutSearch(sharedRow, 'pr', afterCustom.assets, 'pr_cropped') &&
+        matchesLayoutSearch(sharedRow, 'pr', afterCustom.assets, '2') &&
+        !matchesLayoutSearch(sharedRow, 'mag', afterCustom.assets, '02C4099') &&
+        matchesLayoutSearch(afterCustom.rows[drillRowId], drillId, afterCustom.assets, '02C4099'),
+    );
+
+    // 4. Delta sync and Elvis sharedFile sync carry per-property custom assets across sites
+    const customDelta = buildDelta(afterCustom, beforeCustom);
+    const mergedCustom = mergeDelta(beforeCustom, customDelta);
+    check(
+      'buildDelta + mergeDelta syncs per-property custom imageHash and pixels across sites',
+      effectiveImageHash(mergedCustom.doc.rows[sharedRowId], 'mag') === magRetouchAsset.hash &&
+        effectiveImageHash(mergedCustom.doc.rows[sharedRowId], 'pr') === prBaseAsset.hash &&
+        Boolean(mergedCustom.doc.assets[magRetouchAsset.hash]) &&
+        Boolean(mergedCustom.doc.assets[prBaseAsset.hash]),
+      mergedCustom.summary,
+    );
+
+    const spCustom = sharedPayload(afterCustom);
+    const ppCustom = photosPayload(afterCustom);
+    const remoteFromShared = mergePhotos(mergeShared(emptyDocument(), [spCustom]).doc, [ppCustom]).doc;
+    check(
+      'Elvis sharedFile sync delivers both shared and property-specific unlinked retouched previews',
+      effectiveImageHash(remoteFromShared.rows[sharedRowId], 'mag') === magRetouchAsset.hash &&
+        effectiveImageHash(remoteFromShared.rows[sharedRowId], 'pr') === prBaseAsset.hash &&
+        Boolean(remoteFromShared.assets[magRetouchAsset.hash]) &&
+        Boolean(remoteFromShared.assets[prBaseAsset.hash]),
+    );
+
+    // 5. Reverting Magazine back to Shared clears track override and prunes orphaned custom asset
+    await tick();
+    s.clearTrackImage(sharedRowId, 'mag');
+    const afterClear = useTrackerStore.getState().doc;
+    check(
+      'clearTrackImage reverts property back to shared preview and prunes orphaned custom asset',
+      effectiveImageHash(afterClear.rows[sharedRowId], 'mag') === prBaseAsset.hash &&
+        hasCustomPropertyAsset(afterClear.rows[sharedRowId], 'mag') === false &&
+        hasDistinctPropertyAssets(afterClear.rows[sharedRowId], ['mag', 'pr']) === false &&
+        !afterClear.assets[magRetouchAsset.hash] &&
+        Boolean(afterClear.assets[prBaseAsset.hash]),
+    );
+
+    // 6. Per-property Elvis links: Magazine links to A_MAG while Press release keeps shared A_PR
+    const stamp1 = { t: Date.now() + 10, d: 'mac-1', u: 'Retoucher' };
+    const hitPr = {
+      id: 'A_PR',
+      name: '02C3001_PR.psd',
+      metadata: { filename: '02C3001_PR.psd', folderPath: '/Shoots/PR' },
+    };
+    const hitMag = {
+      id: 'A_MAG',
+      name: '02C3001_MAG_clothing.psd',
+      metadata: { filename: '02C3001_MAG_clothing.psd', folderPath: '/Shoots/MAG' },
+    };
+    const docWithSharedElvis = linkRow(
+      afterClear,
+      sharedRowId,
+      { assetId: 'A_PR', name: '02C3001_PR.psd', folder: '/Shoots/PR' },
+      stamp1,
+      undefined,
+      null,
+    );
+    const docWithElvis = linkRow(
+      docWithSharedElvis,
+      sharedRowId,
+      { assetId: 'A_MAG', name: '02C3001_MAG_clothing.psd', folder: '/Shoots/MAG' },
+      { ...stamp1, t: stamp1.t + 5 },
+      undefined,
+      'mag',
+    );
+    const rowWithBothElvis = docWithElvis.rows[sharedRowId];
+
+    const ids = linkedAssetIds(docWithElvis);
+    const magElvisInfo = effectiveElvisAsset(rowWithBothElvis, 'mag');
+    const prElvisInfo = effectiveElvisAsset(rowWithBothElvis, 'pr');
+    check(
+      'linkRow supports separate Elvis links per property while linkedAssetIds tracks both asset IDs',
+      ids.includes('A_PR') &&
+        ids.includes('A_MAG') &&
+        magElvisInfo.assetId === 'A_MAG' &&
+        magElvisInfo.isOverride === true &&
+        prElvisInfo.assetId === 'A_PR' &&
+        prElvisInfo.isOverride === false,
+      { ids, magElvisInfo, prElvisInfo },
+    );
+
+    const previewPr = fakeAsset('02C3001_PR_elvis.jpg', new Uint8Array([31, 32, 33]));
+    const previewMag = fakeAsset('02C3001_MAG_elvis.jpg', new Uint8Array([41, 42, 43, 44]));
+    const appliedDoc = applyPreviews(
+      docWithElvis,
+      [hitPr, hitMag],
+      [
+        { assetId: 'A_PR', version: 'v1', asset: previewPr },
+        { assetId: 'A_MAG', version: 'v2', asset: previewMag },
+      ],
+    );
+    check(
+      'applyPreviews updates shared PR preview and Magazine custom preview independently on the same shot',
+      effectiveImageHash(appliedDoc.rows[sharedRowId], 'pr') === previewPr.hash &&
+        effectiveImageHash(appliedDoc.rows[sharedRowId], 'mag') === previewMag.hash &&
+        hasDistinctPropertyAssets(appliedDoc.rows[sharedRowId], ['mag', 'pr']) === true,
+    );
+
+    const docUnlinkedMag = unlinkRow(appliedDoc, sharedRowId, { ...stamp1, t: stamp1.t + 20 }, 'mag');
+    const unlinkedMag = docUnlinkedMag.rows[sharedRowId];
+    check(
+      'unlinkRow(..., "mag") clears Magazine Elvis override while keeping Press release linked',
+      unlinkedMag.tracks.mag.elvisAssetId === '' && unlinkedMag.elvisAssetId === 'A_PR',
     );
   }
 
