@@ -40,7 +40,7 @@ jobs:
           npm test
 
       - name: Build native macOS DMG and ZIP installers (Intel 10.13+ & Apple Silicon)
-        run: npx electron-builder --mac dmg zip --x64 --arm64 -c.compression=normal
+        run: npx electron-builder --mac dmg zip --x64 --arm64 -c.compression=normal --publish never
 
       - name: Prepare release artifacts
         run: |
