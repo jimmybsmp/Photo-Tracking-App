@@ -80,7 +80,7 @@ import {
  */
 
 type Size = 's' | 'm' | 'l';
-type Shape = 'landscape' | 'portrait' | 'square';
+type Shape = 'original' | 'landscape' | 'portrait' | 'square';
 type CardRenderMode = 'layout' | 'photo';
 type OutlineFilter = 'all' | Exclude<ShotOutlineId, 'none'>;
 
@@ -89,12 +89,14 @@ const SIZES: Record<Size, { label: string; main: number }> = {
   m: { label: 'M', main: 340 },
   l: { label: 'L', main: 460 },
 };
-const SHAPES: Record<Shape, { label: string; ratio: number }> = {
-  landscape: { label: 'Landscape', ratio: 3 / 2 },
-  portrait: { label: 'Portrait', ratio: 2 / 3 },
-  square: { label: 'Square', ratio: 1 },
+const SHAPES: Record<Shape, { label: string; ratio: number | null }> = {
+  original: { label: 'Original', ratio: null },
+  landscape: { label: '3:2', ratio: 3 / 2 },
+  portrait: { label: '2:3', ratio: 2 / 3 },
+  square: { label: '1:1', ratio: 1 },
 };
 const ALT_SCALE = 0.76;
+const CROP_PRESETS = [1, 1.25, 1.5, 2, 3];
 
 /** Module-level drag payload so dragOver can inspect the dragged card across browsers. */
 let activeLayoutDrag: { rowId: string; propId: string; position: string; kind: 'main' | 'alt' } | null = null;
@@ -157,6 +159,7 @@ export function LayoutView() {
   const openRow = useTrackerStore((s) => s.openRow);
   const storeActivePropId = useUiStore((s) => s.activePropertyId);
   const focusedShot = useUiStore((s) => s.focusedShot);
+  const cropEditTarget = useUiStore((s) => s.cropEditTarget);
   const openProperties = useUiStore((s) => s.openProperties);
   const properties = useProperties();
   const identity = useIdentity();
@@ -165,7 +168,7 @@ export function LayoutView() {
 
   const [chosen, setChosen] = usePref<string>('property', properties[0]?.id ?? '', properties.map((p) => p.id));
   const [size, setSize] = usePref<Size>('size', 'm', Object.keys(SIZES));
-  const [shape, setShape] = usePref<Shape>('shape', 'landscape', Object.keys(SHAPES));
+  const [shape, setShape] = usePref<Shape>('shape', 'original', Object.keys(SHAPES));
   const [cardMode, setCardMode] = usePref<CardRenderMode>('cardMode', 'layout', ['layout', 'photo']);
   const [outlineFilter, setOutlineFilter] = useState<OutlineFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -188,6 +191,19 @@ export function LayoutView() {
       useUiStore.getState().setActivePropertyId(prop.id);
     }
   }, [prop?.id]);
+
+  // Whenever a shot or Alt drops into a slot that has a Page Layout template, ensure Page Layout mode is active.
+  useEffect(() => {
+    if (!cropEditTarget || !prop || cropEditTarget.side !== prop.id || cardMode === 'layout') return;
+    const row = doc.rows[cropEditTarget.rowId];
+    if (!row) return;
+    const pos = trackOf(row, prop.id).position.trim();
+    const tpl = pos ? doc.slotTemplates?.[slotTemplateKey(prop.id, pos)] : undefined;
+    if (tpl?.imageHash && doc.assets[tpl.imageHash] && tpl.box) {
+      setCardMode('layout');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cropEditTarget, prop?.id]);
 
   // ⌘F / Ctrl+F focuses the Layout search box cleanly when no modal is open.
   useEffect(() => {
@@ -687,7 +703,7 @@ export function LayoutView() {
                     </div>
                     <div className="slot-cards-row">
                       {slot.mains.length === 0 ? (
-                        <div className="slot-missing" style={{ width: frame.main, aspectRatio: String(frame.ratio) }}>
+                        <div className="slot-missing" style={{ width: frame.main, aspectRatio: String(frame.ratio ?? 3 / 2) }}>
                           No main select chosen
                         </div>
                       ) : (
@@ -801,7 +817,7 @@ function LayoutCardImpl({
   rowId: string;
   prop: PropertyDef;
   width: number;
-  ratio: number;
+  ratio: number | null;
   kind: 'main' | 'alt';
   slotPosition: string;
   siblingIds: string[];
@@ -819,6 +835,8 @@ function LayoutCardImpl({
   const allAssets = useTrackerStore((s) => s.doc.assets);
   const expanded = useTrackerStore((s) => s.activeRowId === rowId);
   const isFocused = useUiStore((s) => s.focusedShot?.rowId === rowId && s.focusedShot?.side === prop.id);
+  const cropEditing = useUiStore((s) => s.cropEditTarget?.rowId === rowId && s.cropEditTarget?.side === prop.id);
+  const setCropEditTarget = useUiStore((s) => s.setCropEditTarget);
   const openProperties = useUiStore((s) => s.openProperties);
   const setField = useTrackerStore((s) => s.setField);
   const toggleStage = useTrackerStore((s) => s.toggleStage);
@@ -835,8 +853,13 @@ function LayoutCardImpl({
   const retouchers = useRetouchers();
   const { importInto } = useFileImport();
 
-  const [cropEditing, setCropEditing] = useState(false);
+  const setCropEditing = (next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved = typeof next === 'function' ? next(cropEditing) : next;
+    setCropEditTarget(resolved ? { rowId, side: prop.id } : null);
+  };
+
   const [loadedDim, setLoadedDim] = useState<{ w: number; h: number } | null>(null);
+  const [liveCropUi, setLiveCropUi] = useState<Crop | null>(null);
   const [dragTarget, setDragTarget] = useState<'before' | 'after' | 'swap' | null>(null);
   const [fileDropOver, setFileDropOver] = useState(false);
   const [showElvisInline, setShowElvisInline] = useState(false);
@@ -855,29 +878,45 @@ function LayoutCardImpl({
   const savedPos = row ? trackOf(row, prop.id).position : '';
   const [posDraft, setPosDraft] = useState(savedPos);
 
+  const needsHighRes = cropEditing || expanded || (saved?.zoom ?? 1) > 1.35 || width >= 400;
+  const url = asset ? (needsHighRes ? asset.reviewUrl || asset.thumbUrl : asset.thumbUrl || asset.reviewUrl) : undefined;
+
+  // Reset decoded natural dimensions whenever the image URL changes so a replacement shot is never squashed.
+  useEffect(() => {
+    setLoadedDim(null);
+  }, [url]);
+
   useEffect(() => {
     setPosDraft(savedPos);
   }, [savedPos]);
 
   useEffect(() => {
     live.current = saved;
+    setLiveCropUi(null);
   }, [saved]);
 
-  // Auto-scroll newly focused/expanded card gently into view
   useEffect(() => {
-    if (expanded && cardRef.current) {
+    if (!cropEditing) setLiveCropUi(null);
+  }, [cropEditing]);
+
+  // Auto-scroll newly focused/expanded/crop-editing card gently into view
+  useEffect(() => {
+    if ((expanded || cropEditing) && cardRef.current) {
       cardRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
-  }, [expanded]);
+  }, [expanded, cropEditing]);
 
   useEffect(() => {
     if (!cropEditing) return undefined;
     const done = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' || e.key === 'Enter') setCropEditing(false);
+      if (e.key === 'Escape' || e.key === 'Enter') {
+        e.preventDefault();
+        setCropEditTarget(null);
+      }
     };
     window.addEventListener('keydown', done);
     return () => window.removeEventListener('keydown', done);
-  }, [cropEditing]);
+  }, [cropEditing, setCropEditTarget]);
 
   // Clear file drop ring cleanly if OS drop finishes anywhere
   useEffect(() => {
@@ -890,12 +929,13 @@ function LayoutCardImpl({
     };
   }, []);
 
-  const needsHighRes = cropEditing || expanded || (saved?.zoom ?? 1) > 1.35 || width >= 400;
-  const url = asset ? (needsHighRes ? asset.reviewUrl || asset.thumbUrl : asset.thumbUrl || asset.reviewUrl) : undefined;
+  // Prefer decoded img.naturalWidth/Height once loaded so stale metadata can never squash an image.
   const natural =
-    asset && asset.width > 0 && asset.height > 0
-      ? { w: asset.width, h: asset.height }
-      : loadedDim;
+    loadedDim && loadedDim.w > 0 && loadedDim.h > 0
+      ? loadedDim
+      : asset && asset.width > 0 && asset.height > 0
+        ? { w: asset.width, h: asset.height }
+        : null;
 
   // Non-passive wheel zoom when cropping in plain-photo mode (CompositePageFrame handles its own wheel zoom)
   useEffect(() => {
@@ -904,7 +944,7 @@ function LayoutCardImpl({
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       const c = live.current ?? NO_CROP;
-      commit({ ...c, zoom: Math.min(MAX_CROP_ZOOM, Math.max(1, c.zoom * (1 - e.deltaY * 0.0015))) }, true);
+      commit({ ...c, zoom: Math.min(MAX_CROP_ZOOM, Math.max(1, c.zoom * (1 - e.deltaY * 0.0018))) }, true);
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
@@ -930,24 +970,27 @@ function LayoutCardImpl({
   const effectiveElvis = effectiveElvisAsset(row, side);
 
   const cardWidth = expanded ? Math.max(width, 365) : width;
-  const height = Math.round(cardWidth / ratio);
+  const effectiveRatio = ratio ?? (natural ? Math.min(2.2, Math.max(0.55, natural.w / natural.h)) : 3 / 2);
+  const height = Math.round(cardWidth / effectiveRatio);
   const place = (c: Crop | null) => (natural ? placement(c, cardWidth, height, natural.w, natural.h) : null);
 
   const paint = (c: Crop) => {
     const p = place(c);
     live.current = p ? p.shown : c;
+    setLiveCropUi(live.current);
     if (imgRef.current && p) {
       Object.assign(imgRef.current.style, {
         width: `${p.w}px`,
         height: `${p.h}px`,
-        left: `${p.style.left}px`,
-        top: `${p.style.top}px`,
+        left: `${p.left}px`,
+        top: `${p.top}px`,
       });
     }
   };
 
   const commit = (c: Crop, typing = false) => {
     if (!useComposite) paint(c);
+    else setLiveCropUi(c);
     setField(rowId, trackPath(prop.id, 'crop'), (useComposite ? c : live.current) ?? c, { typing });
   };
 
@@ -1054,8 +1097,16 @@ function LayoutCardImpl({
       e.stopPropagation();
       setDragTarget(null);
       setFileDropOver(false);
+      const droppedFile = e.dataTransfer.files[0];
       // On a shared shot (2+ properties), dropping onto this property's card sets this property's retouch only!
-      void importInto(rowId, e.dataTransfer.files[0], isSharedShot ? side : null);
+      void (async () => {
+        await importInto(rowId, droppedFile, isSharedShot ? side : null);
+        // When this slot has a Page Layout template, immediately open aspect-locked Resize/Crop so the shot can be fit right away!
+        if (slotBgAsset && slotBox) {
+          useUiStore.getState().setFocusedShot({ rowId, side });
+          setCropEditTarget({ rowId, side });
+        }
+      })();
       return;
     }
     e.preventDefault();
@@ -1168,20 +1219,28 @@ function LayoutCardImpl({
             crop={saved}
             editing={cropEditing}
             onCommitCrop={commit}
+            onLiveCropChange={setLiveCropUi}
             showBoxOutline={cropEditing || !url}
           />
         ) : url ? (
-          <img
-            ref={imgRef}
-            src={url}
-            alt=""
-            loading="lazy"
-            decoding="async"
-            draggable={false}
-            className={natural ? 'lc-placed' : ''}
-            style={place(saved)?.style}
-            onLoad={(e) => setLoadedDim({ w: e.currentTarget.naturalWidth || 1, h: e.currentTarget.naturalHeight || 1 })}
-          />
+          <>
+            <img
+              ref={imgRef}
+              src={url}
+              alt=""
+              loading="lazy"
+              decoding="async"
+              draggable={false}
+              className={natural ? 'lc-placed' : ''}
+              style={place(saved)?.style}
+              onLoad={(e) => setLoadedDim({ w: e.currentTarget.naturalWidth || 1, h: e.currentTarget.naturalHeight || 1 })}
+            />
+            {cropEditing && (
+              <span className="comp-page-zoom-hud lc-plain-zoom-hud no-print">
+                {Math.round(((liveCropUi ?? saved)?.zoom ?? 1) * 100)}% · Locked
+              </span>
+            )}
+          </>
         ) : (
           <button
             type="button"
@@ -1228,7 +1287,11 @@ function LayoutCardImpl({
         {/* File Drop Hint Overlay */}
         {fileDropOver && (
           <div className="lc-drop-hint no-print">
-            {isSharedShot ? `Drop to set ${prop.name} preview only` : 'Drop to replace photo'}
+            {isSharedShot
+              ? `Drop to set ${prop.name} preview only`
+              : slotBgAsset && slotBox
+                ? 'Drop to place in page layout & resize'
+                : 'Drop to replace photo'}
           </div>
         )}
 
@@ -1286,37 +1349,92 @@ function LayoutCardImpl({
             {url && (
               <button
                 type="button"
-                className="lc-action-btn"
+                className="lc-action-btn lc-action-btn-accent"
                 onClick={() => setCropEditing(true)}
-                title={useComposite ? 'Crop & position this photo inside the page layout box' : 'Frame this photo on its subject'}
+                title={
+                  useComposite
+                    ? 'Resize (100%–600%, aspect locked) & crop this photo inside the page layout'
+                    : 'Resize (100%–600%, aspect locked) & crop this photo'
+                }
               >
-                Crop
+                <CropIcon size={10} /> Resize
               </button>
             )}
           </div>
         )}
       </div>
 
-      {/* Live Crop Slider Bar */}
-      {cropEditing && (
-        <div className="lc-crop-tools no-print" onClick={(e) => e.stopPropagation()}>
-          <input
-            type="range"
-            min={1}
-            max={MAX_CROP_ZOOM}
-            step={0.05}
-            value={(useComposite ? saved : live.current ?? saved)?.zoom ?? 1}
-            onChange={(e) => commit({ ...((useComposite ? saved : live.current) ?? NO_CROP), zoom: Number(e.target.value) }, true)}
-            aria-label="Zoom"
-          />
-          <button type="button" className="btn btn-sm btn-ghost" onClick={() => commit(NO_CROP)}>
-            Reset
-          </button>
-          <button type="button" className="btn btn-sm btn-primary" onClick={() => setCropEditing(false)}>
-            Done
-          </button>
-        </div>
-      )}
+      {/* Aspect-Locked Resize & Crop Controls (100%–600%) */}
+      {cropEditing && (() => {
+        const currentCrop = liveCropUi ?? saved ?? NO_CROP;
+        const currentZoom = currentCrop.zoom;
+        const zoomPct = Math.round(currentZoom * 100);
+        const setZoom = (nextZoom: number, typing = false) => {
+          const clamped = Math.min(MAX_CROP_ZOOM, Math.max(1, Math.round(nextZoom * 100) / 100));
+          commit({ ...currentCrop, zoom: clamped }, typing);
+        };
+        return (
+          <div className="lc-crop-panel no-print" onClick={(e) => e.stopPropagation()}>
+            <div className="lc-crop-bar-top">
+              <span className="lc-crop-pct" title="Exact shot proportions are locked — never squashed">
+                {zoomPct}%
+              </span>
+              <button
+                type="button"
+                className="lc-crop-step-btn"
+                disabled={currentZoom <= 1.01}
+                onClick={() => setZoom(currentZoom - 0.15)}
+                title="Zoom out 15%"
+              >
+                −
+              </button>
+              <input
+                type="range"
+                min={1}
+                max={MAX_CROP_ZOOM}
+                step={0.05}
+                value={currentZoom}
+                onChange={(e) => setZoom(Number(e.target.value), true)}
+                aria-label="Resize scale (aspect locked)"
+              />
+              <button
+                type="button"
+                className="lc-crop-step-btn"
+                disabled={currentZoom >= MAX_CROP_ZOOM - 0.01}
+                onClick={() => setZoom(currentZoom + 0.15)}
+                title="Zoom in 15%"
+              >
+                +
+              </button>
+            </div>
+            <div className="lc-crop-bar-bottom">
+              <div className="lc-crop-presets">
+                {CROP_PRESETS.map((z) => (
+                  <button
+                    key={z}
+                    type="button"
+                    className={`lc-crop-preset-btn ${Math.abs(currentZoom - z) < 0.04 ? 'is-active' : ''}`}
+                    onClick={() => setZoom(z)}
+                    title={`Scale to ${Math.round(z * 100)}% (aspect locked)`}
+                  >
+                    {Math.round(z * 100)}%
+                  </button>
+                ))}
+              </div>
+              <span className="spacer" />
+              <button type="button" className="btn btn-sm btn-ghost" onClick={() => commit(NO_CROP)}>
+                Reset
+              </button>
+              <button type="button" className="btn btn-sm btn-primary" onClick={() => setCropEditing(false)}>
+                Done
+              </button>
+            </div>
+            <div className="lc-crop-hint muted small">
+              Aspect locked · drag photo to pan · drag corners or scroll to resize
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Compact Summary Footer when collapsed */}
       {!expanded ? (
@@ -1391,7 +1509,24 @@ function LayoutCardImpl({
           {notes && <p className="lc-notes">{notes}</p>}
           <div className="lc-compact-meta muted small">
             <span>{sideStatusLabel(row, side)}</span>
-            <span className="lc-edit-cue no-print">Click to edit · Space</span>
+            {url && (useComposite || (saved?.zoom ?? 1) > 1.01) ? (
+              <button
+                type="button"
+                className={`lc-crop-quick-btn no-print ${(saved?.zoom ?? 1) > 1.01 ? 'is-zoomed' : ''}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setCropEditing(!cropEditing);
+                }}
+                title="Resize (100%–600%, aspect locked) & crop inside this page layout"
+              >
+                <CropIcon size={10} />
+                <span>
+                  {(saved?.zoom ?? 1) > 1.01 ? `${Math.round((saved?.zoom ?? 1) * 100)}% · Resize` : 'Resize / Fit'}
+                </span>
+              </button>
+            ) : (
+              <span className="lc-edit-cue no-print">Click to edit · Space</span>
+            )}
           </div>
         </figcaption>
       ) : (
@@ -1777,9 +1912,9 @@ function LayoutCardImpl({
                 type="button"
                 className="btn btn-sm btn-ghost"
                 onClick={() => setCropEditing((v) => !v)}
-                title="Crop / reframe photo"
+                title="Resize (100%–600%, aspect locked) & crop photo inside layout"
               >
-                <CropIcon size={12} /> Crop
+                <CropIcon size={12} /> {cropEditing ? 'Done Resize' : 'Resize / Crop'}
               </button>
             )}
             <button
@@ -1819,7 +1954,13 @@ function LayoutCardImpl({
               accept="image/*"
               hidden
               onChange={(e) => {
-                void importInto(rowId, e.target.files?.[0], null);
+                const f = e.target.files?.[0];
+                if (f) {
+                  void (async () => {
+                    await importInto(rowId, f, null);
+                    if (slotBgAsset && slotBox) setCropEditTarget({ rowId, side });
+                  })();
+                }
                 e.target.value = '';
               }}
             />
@@ -1829,7 +1970,13 @@ function LayoutCardImpl({
               accept="image/*"
               hidden
               onChange={(e) => {
-                void importInto(rowId, e.target.files?.[0], side);
+                const f = e.target.files?.[0];
+                if (f) {
+                  void (async () => {
+                    await importInto(rowId, f, side);
+                    if (slotBgAsset && slotBox) setCropEditTarget({ rowId, side });
+                  })();
+                }
                 e.target.value = '';
               }}
             />

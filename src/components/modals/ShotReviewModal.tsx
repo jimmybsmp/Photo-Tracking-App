@@ -62,7 +62,10 @@ import {
   CompositePageFrame,
   NO_CROP,
   shotOutlineStatus,
+  useFittedBox,
 } from '@/components/layout/SlotPagePreview';
+
+const BOX_CROP_PRESETS = [1, 1.25, 1.5, 2, 3];
 
 const ZOOM_PRESETS = [
   { label: 'Fit', value: 1 },
@@ -173,10 +176,24 @@ export function ShotReviewModal() {
   const [stageMode, setStageMode] = useState<StageMode>(() => target?.initialMode ?? 'photo');
   const [compareUseLayout, setCompareUseLayout] = useState(false);
   const [cropEditing, setCropEditing] = useState(false);
+  const [liveBoxCrop, setLiveBoxCrop] = useState<Crop | null>(null);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
+  const layoutStageRef = useRef<HTMLDivElement>(null);
   const panDragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
   const backdropDownRef = useRef(false);
+
+  const fittedLayout = useFittedBox(
+    layoutStageRef,
+    bgAsset && bgAsset.width > 0 ? bgAsset.width : 16,
+    bgAsset && bgAsset.height > 0 ? bgAsset.height : 10,
+    16,
+    cropEditing ? 96 : 48,
+  );
+
+  useEffect(() => {
+    setLiveBoxCrop(null);
+  }, [target?.rowId, prop?.id, track?.crop, cropEditing]);
 
   // Sync stageMode if opened with an explicit initialMode (e.g. "Verify Side-by-Side" from a card)
   useEffect(() => {
@@ -579,10 +596,10 @@ export function ShotReviewModal() {
                 type="button"
                 className={`btn btn-sm ${cropEditing ? 'btn-primary' : ''}`}
                 onClick={() => setCropEditing((v) => !v)}
-                title="Drag & scroll photo inside the replaceable layout box"
+                title="Drag photo to pan · drag corners or scroll to resize (100%–600%, aspect locked)"
               >
                 <CropIcon size={12} />
-                <span>{cropEditing ? 'Done Cropping' : 'Crop in Box'}</span>
+                <span>{cropEditing ? 'Done Resizing' : 'Resize / Crop'}</span>
               </button>
             )}
 
@@ -765,7 +782,7 @@ export function ShotReviewModal() {
                 })}
               </div>
             ) : stageMode === 'layout' && bgAsset && slotTemplate?.box ? (
-              <div className="srm-layout-stage-inner">
+              <div ref={layoutStageRef} className="srm-layout-stage-inner">
                 <CompositePageFrame
                   bgAsset={bgAsset}
                   box={slotTemplate.box}
@@ -775,29 +792,71 @@ export function ShotReviewModal() {
                   crop={track.crop}
                   editing={cropEditing}
                   onCommitCrop={commitBoxCrop}
+                  onLiveCropChange={setLiveBoxCrop}
                   highResBg
                   showBoxOutline={cropEditing}
                   className="srm-comp-frame"
+                  style={fittedLayout ? { width: `${fittedLayout.w}px`, height: `${fittedLayout.h}px` } : undefined}
                 />
-                {cropEditing && (
-                  <div className="srm-crop-bar">
-                    <span className="muted small">Drag inside photo opening to pan · scroll or slide to zoom</span>
-                    <input
-                      type="range"
-                      min={1}
-                      max={MAX_CROP_ZOOM}
-                      step={0.05}
-                      value={track.crop?.zoom ?? 1}
-                      onChange={(e) => commitBoxCrop({ ...(track.crop ?? NO_CROP), zoom: Number(e.target.value) }, true)}
-                    />
-                    <button type="button" className="btn btn-sm btn-ghost" onClick={() => commitBoxCrop(NO_CROP)}>
-                      Reset
-                    </button>
-                    <button type="button" className="btn btn-sm btn-primary" onClick={() => setCropEditing(false)}>
-                      Done
-                    </button>
-                  </div>
-                )}
+                {cropEditing && (() => {
+                  const cur = liveBoxCrop ?? track.crop ?? NO_CROP;
+                  const zoomPct = Math.round(cur.zoom * 100);
+                  const setBoxZoom = (nextZoom: number, typing = false) => {
+                    const clamped = Math.min(MAX_CROP_ZOOM, Math.max(1, Math.round(nextZoom * 100) / 100));
+                    commitBoxCrop({ ...cur, zoom: clamped }, typing);
+                  };
+                  return (
+                    <div className="srm-crop-bar">
+                      <span className="lc-crop-pct">{zoomPct}%</span>
+                      <span className="muted small">Aspect locked</span>
+                      <button
+                        type="button"
+                        className="lc-crop-step-btn"
+                        disabled={cur.zoom <= 1.01}
+                        onClick={() => setBoxZoom(cur.zoom - 0.15)}
+                        title="Zoom out 15%"
+                      >
+                        −
+                      </button>
+                      <input
+                        type="range"
+                        min={1}
+                        max={MAX_CROP_ZOOM}
+                        step={0.05}
+                        value={cur.zoom}
+                        onChange={(e) => setBoxZoom(Number(e.target.value), true)}
+                        aria-label="Resize photo scale (aspect locked)"
+                      />
+                      <button
+                        type="button"
+                        className="lc-crop-step-btn"
+                        disabled={cur.zoom >= MAX_CROP_ZOOM - 0.01}
+                        onClick={() => setBoxZoom(cur.zoom + 0.15)}
+                        title="Zoom in 15%"
+                      >
+                        +
+                      </button>
+                      <div className="lc-crop-presets">
+                        {BOX_CROP_PRESETS.map((z) => (
+                          <button
+                            key={z}
+                            type="button"
+                            className={`lc-crop-preset-btn ${Math.abs(cur.zoom - z) < 0.04 ? 'is-active' : ''}`}
+                            onClick={() => setBoxZoom(z)}
+                          >
+                            {Math.round(z * 100)}%
+                          </button>
+                        ))}
+                      </div>
+                      <button type="button" className="btn btn-sm btn-ghost" onClick={() => commitBoxCrop(NO_CROP)}>
+                        Reset
+                      </button>
+                      <button type="button" className="btn btn-sm btn-primary" onClick={() => setCropEditing(false)}>
+                        Done
+                      </button>
+                    </div>
+                  );
+                })()}
               </div>
             ) : displayUrl ? (
               <div

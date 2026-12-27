@@ -55,6 +55,9 @@ interface UiStore {
   /** Row ID of a newly added Alt (or empty shot) waiting for the replacement photo file picker. */
   pendingAltPhotoRowId: string | null;
   requestAltPhotoPicker: (rowId: string | null) => void;
+  /** Shot card currently in interactive aspect-locked Resize / Crop mode on the Layout page. */
+  cropEditTarget: { rowId: string; side: string } | null;
+  setCropEditTarget: (target: { rowId: string; side: string } | null) => void;
 }
 
 export const useUiStore = create<UiStore>((set, get) => ({
@@ -101,4 +104,6 @@ export const useUiStore = create<UiStore>((set, get) => ({
   closePhotoImportPrompt: () => set({ pendingPhotoImport: null }),
   pendingAltPhotoRowId: null,
   requestAltPhotoPicker: (rowId) => set({ pendingAltPhotoRowId: rowId }),
+  cropEditTarget: null,
+  setCropEditTarget: (target) => set({ cropEditTarget: target }),
 }));

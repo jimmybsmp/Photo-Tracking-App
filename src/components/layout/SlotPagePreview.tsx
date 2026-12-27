@@ -5,6 +5,7 @@ import {
   type CSSProperties,
   type DragEvent as ReactDragEvent,
   type PointerEvent as ReactPointerEvent,
+  type RefObject,
 } from 'react';
 import { Crop as CropIcon, ImagePlus, Layers, Trash2, X } from 'lucide-react';
 import { useTrackerStore } from '@/state/useTrackerStore';
@@ -63,11 +64,48 @@ export function shotOutlineStatus(row: ShotRow, side: Side): ShotOutlineInfo {
 export const NO_CROP: Crop = { x: 50, y: 50, zoom: 1 };
 
 const clampPct = (n: number) => Math.min(100, Math.max(0, n));
+const clampZoom = (z: number) => Math.min(MAX_CROP_ZOOM, Math.max(1, Number.isFinite(z) ? z : 1));
 
 /**
- * Where the photo sits in its frame for a crop: scaled to cover the frame,
- * times the crop's zoom, with the crop's point (percent of the photo) in the
- * middle of the frame — moved only as far as keeps the frame covered.
+ * Compute the largest width × height rectangle that fits inside a container
+ * while locking strictly to `natW / natH` (zero letterboxing, zero squashing).
+ */
+export function useFittedBox(
+  wrapRef: RefObject<HTMLElement | null>,
+  natW: number,
+  natH: number,
+  padX = 0,
+  padY = 0,
+): { w: number; h: number } | null {
+  const [size, setSize] = useState<{ w: number; h: number } | null>(null);
+
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el || natW <= 0 || natH <= 0) return undefined;
+    const compute = () => {
+      const rect = el.getBoundingClientRect();
+      const availW = Math.max(40, rect.width - padX);
+      const availH = Math.max(40, rect.height - padY);
+      const scale = Math.min(availW / natW, availH / natH);
+      const w = Math.max(40, Math.floor(natW * scale));
+      const h = Math.max(40, Math.floor(natH * scale));
+      setSize((prev) => (prev && prev.w === w && prev.h === h ? prev : { w, h }));
+    };
+    compute();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const ro = new ResizeObserver(compute);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [wrapRef, natW, natH, padX, padY]);
+
+  return size;
+}
+
+/**
+ * Where the photo sits in its frame for a crop: scaled STRICTLY proportionally
+ * (`w / h === natW / natH`, never squashed on any side) to cover the frame at
+ * 100% (`zoom = 1`) and scale up to `MAX_CROP_ZOOM` (600%), with the crop's
+ * focus point in the middle of the frame — clamped so the opening stays covered.
  */
 export function placement(crop: Crop | null, frameW: number, frameH: number, natW: number, natH: number) {
   if (frameW <= 0 || frameH <= 0 || natW <= 0 || natH <= 0) {
@@ -75,29 +113,41 @@ export function placement(crop: Crop | null, frameW: number, frameH: number, nat
       shown: crop ?? NO_CROP,
       w: Math.max(1, frameW),
       h: Math.max(1, frameH),
+      left: 0,
+      top: 0,
       style: { width: '100%', height: '100%', left: 0, top: 0 } as CSSProperties,
     };
   }
   const c = crop ?? NO_CROP;
-  const scale = Math.max(frameW / natW, frameH / natH) * c.zoom;
+  const zoom = clampZoom(c.zoom);
+  const scale = Math.max(frameW / natW, frameH / natH) * zoom;
   const w = natW * scale;
   const h = natH * scale;
   const halfX = (frameW / 2 / w) * 100;
   const halfY = (frameH / 2 / h) * 100;
   const x = Math.min(100 - halfX, Math.max(halfX, c.x));
   const y = Math.min(100 - halfY, Math.max(halfY, c.y));
+  const left = frameW / 2 - (x / 100) * w;
+  const top = frameH / 2 - (y / 100) * h;
   return {
-    shown: { x, y, zoom: c.zoom },
+    shown: { x, y, zoom },
     w,
     h,
+    left,
+    top,
     style: {
-      width: w,
-      height: h,
-      left: frameW / 2 - (x / 100) * w,
-      top: frameH / 2 - (y / 100) * h,
+      width: `${w}px`,
+      height: `${h}px`,
+      left: `${left}px`,
+      top: `${top}px`,
     } as CSSProperties,
   };
 }
+
+type PhotoResizeCorner = 'nw' | 'ne' | 'sw' | 'se';
+type PhotoEditDrag =
+  | { kind: 'pan'; startX: number; startY: number; start: Crop }
+  | { kind: 'scale'; centerX: number; centerY: number; startDist: number; start: Crop };
 
 /**
  * Renders a slot page template together with a shot photo cropped inside the
@@ -105,6 +155,10 @@ export function placement(crop: Crop | null, frameW: number, frameH: number, nat
  * - 'background' (default): Template sits behind, shot photo sits ON TOP inside the box.
  * - 'overlay': Shot photo sits behind inside the box, transparent PNG template sits ON TOP
  *              so mastheads, text, frames, or alpha cutouts cleanly overlap the photo.
+ *
+ * Photos are ALWAYS locked to their exact natural aspect ratio (never squashed) and
+ * can be scaled from 100% up to 600% and cropped smoothly via drag, scroll, or
+ * aspect-locked corner resize handles.
  */
 export function CompositePageFrame({
   bgAsset,
@@ -115,6 +169,7 @@ export function CompositePageFrame({
   crop,
   editing = false,
   onCommitCrop,
+  onLiveCropChange,
   highResBg = false,
   showBoxOutline = false,
   showCheckerboard = false,
@@ -129,6 +184,7 @@ export function CompositePageFrame({
   crop: Crop | null;
   editing?: boolean;
   onCommitCrop?: (crop: Crop, typing?: boolean) => void;
+  onLiveCropChange?: (crop: Crop) => void;
   highResBg?: boolean;
   showBoxOutline?: boolean;
   showCheckerboard?: boolean;
@@ -137,41 +193,85 @@ export function CompositePageFrame({
 }) {
   const [bgDim, setBgDim] = useState<{ w: number; h: number } | null>(null);
   const [shotDim, setShotDim] = useState<{ w: number; h: number } | null>(null);
+  const [frameSize, setFrameSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [boxSize, setBoxSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [activeCrop, setActiveCrop] = useState<Crop | null>(null);
+  const frameRef = useRef<HTMLDivElement>(null);
   const boxRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
   const live = useRef<Crop | null>(crop);
-  const drag = useRef<{ x: number; y: number; start: Crop } | null>(null);
+  const drag = useRef<PhotoEditDrag | null>(null);
+
+  const bgUrl = highResBg ? bgAsset.reviewUrl || bgAsset.thumbUrl : bgAsset.reviewUrl || bgAsset.thumbUrl;
+
+  // Reset decoded natural dimensions whenever the image URL changes so stale proportions can never squash a new image.
+  useEffect(() => {
+    setShotDim(null);
+  }, [shotUrl]);
+
+  useEffect(() => {
+    setBgDim(null);
+  }, [bgUrl]);
 
   useEffect(() => {
     live.current = crop;
+    if (!drag.current) setActiveCrop(null);
   }, [crop]);
 
-  // Track rendered pixel dimensions of the replaceable photo box so crop math is pixel-accurate at any scale.
   useEffect(() => {
-    const el = boxRef.current;
-    if (!el) return undefined;
+    if (!editing) {
+      drag.current = null;
+      setActiveCrop(null);
+    }
+  }, [editing]);
+
+  // Track rendered pixel dimensions of BOTH the full page frame and the replaceable photo box.
+  useEffect(() => {
+    const fEl = frameRef.current;
+    const bEl = boxRef.current;
     const measure = () => {
-      const rect = el.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        setBoxSize({ w: rect.width, h: rect.height });
+      if (fEl) {
+        const r = fEl.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) {
+          setFrameSize((prev) =>
+            Math.abs(prev.w - r.width) < 0.25 && Math.abs(prev.h - r.height) < 0.25
+              ? prev
+              : { w: r.width, h: r.height },
+          );
+        }
+      }
+      if (bEl) {
+        const r = bEl.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) {
+          setBoxSize((prev) =>
+            Math.abs(prev.w - r.width) < 0.25 && Math.abs(prev.h - r.height) < 0.25
+              ? prev
+              : { w: r.width, h: r.height },
+          );
+        }
       }
     };
     measure();
     if (typeof ResizeObserver === 'undefined') return undefined;
     const ro = new ResizeObserver(measure);
-    ro.observe(el);
+    if (fEl) ro.observe(fEl);
+    if (bEl) ro.observe(bEl);
     return () => ro.disconnect();
   }, [box?.x, box?.y, box?.w, box?.h]);
 
+  // Prefer actual decoded naturalWidth/naturalHeight once loaded so stale metadata can never stretch an image.
   const bgNatural =
-    bgAsset.width > 0 && bgAsset.height > 0
-      ? { w: bgAsset.width, h: bgAsset.height }
-      : bgDim;
+    bgDim && bgDim.w > 0 && bgDim.h > 0
+      ? bgDim
+      : bgAsset.width > 0 && bgAsset.height > 0
+        ? { w: bgAsset.width, h: bgAsset.height }
+        : null;
   const shotNatural =
-    shotAsset && shotAsset.width > 0 && shotAsset.height > 0
-      ? { w: shotAsset.width, h: shotAsset.height }
-      : shotDim;
+    shotDim && shotDim.w > 0 && shotDim.h > 0
+      ? shotDim
+      : shotAsset && shotAsset.width > 0 && shotAsset.height > 0
+        ? { w: shotAsset.width, h: shotAsset.height }
+        : null;
 
   const place = (c: Crop | null) =>
     shotNatural && boxSize.w > 0 && boxSize.h > 0
@@ -180,13 +280,16 @@ export function CompositePageFrame({
 
   const paint = (c: Crop) => {
     const p = place(c);
-    live.current = p ? p.shown : c;
+    const shown = p ? p.shown : { ...c, zoom: clampZoom(c.zoom) };
+    live.current = shown;
+    setActiveCrop(shown);
+    onLiveCropChange?.(shown);
     if (imgRef.current && p) {
       Object.assign(imgRef.current.style, {
         width: `${p.w}px`,
         height: `${p.h}px`,
-        left: `${p.style.left}px`,
-        top: `${p.style.top}px`,
+        left: `${p.left}px`,
+        top: `${p.top}px`,
       });
     }
   };
@@ -196,50 +299,127 @@ export function CompositePageFrame({
     onCommitCrop?.(live.current ?? c, typing);
   };
 
-  // Non-passive wheel listener for zooming inside the replaceable box while editing crop
+  // Non-passive wheel listener on the whole page frame while editing so scroll zooms smoothly 100% <-> 600%
   useEffect(() => {
-    const el = boxRef.current;
-    if (!el || !editing) return undefined;
+    const el = frameRef.current;
+    if (!el || !editing || !shotUrl) return undefined;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       e.stopPropagation();
       const c = live.current ?? NO_CROP;
-      commit({ ...c, zoom: Math.min(MAX_CROP_ZOOM, Math.max(1, c.zoom * (1 - e.deltaY * 0.0015))) }, true);
+      const nextZoom = clampZoom(c.zoom * (1 - e.deltaY * 0.0018));
+      commit({ ...c, zoom: Math.round(nextZoom * 1000) / 1000 }, true);
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
   });
 
-  const onDown = (e: ReactPointerEvent) => {
-    if (!editing || !shotUrl) return;
+  const onBoxPanDown = (e: ReactPointerEvent) => {
+    if (!editing || !shotUrl || e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-    drag.current = { x: e.clientX, y: e.clientY, start: place(live.current)?.shown ?? live.current ?? NO_CROP };
+    drag.current = {
+      kind: 'pan',
+      startX: e.clientX,
+      startY: e.clientY,
+      start: place(live.current)?.shown ?? live.current ?? NO_CROP,
+    };
   };
 
-  const onMove = (e: ReactPointerEvent) => {
+  const onCornerScaleDown = (e: ReactPointerEvent) => {
+    if (!editing || !shotUrl || e.button !== 0) return;
+    const bEl = boxRef.current;
+    if (!bEl) return;
+    e.preventDefault();
+    e.stopPropagation();
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    const rect = bEl.getBoundingClientRect();
+    const centerX = rect.left + rect.width / 2;
+    const centerY = rect.top + rect.height / 2;
+    const startDist = Math.max(14, Math.hypot(e.clientX - centerX, e.clientY - centerY));
+    drag.current = {
+      kind: 'scale',
+      centerX,
+      centerY,
+      startDist,
+      start: place(live.current)?.shown ?? live.current ?? NO_CROP,
+    };
+  };
+
+  const onPointerMove = (e: ReactPointerEvent) => {
     const d = drag.current;
     if (!d) return;
-    const p = place(d.start);
-    if (!p) return;
+    e.stopPropagation();
+    if (d.kind === 'pan') {
+      const p = place(d.start);
+      if (!p) return;
+      paint({
+        zoom: d.start.zoom,
+        x: clampPct(d.start.x - ((e.clientX - d.startX) / p.w) * 100),
+        y: clampPct(d.start.y - ((e.clientY - d.startY) / p.h) * 100),
+      });
+      return;
+    }
+    const curDist = Math.hypot(e.clientX - d.centerX, e.clientY - d.centerY);
+    const ratio = curDist / d.startDist;
+    const nextZoom = clampZoom(Math.round(d.start.zoom * ratio * 1000) / 1000);
     paint({
-      zoom: d.start.zoom,
-      x: clampPct(d.start.x - ((e.clientX - d.x) / p.w) * 100),
-      y: clampPct(d.start.y - ((e.clientY - d.y) / p.h) * 100),
+      x: d.start.x,
+      y: d.start.y,
+      zoom: nextZoom,
     });
   };
 
-  const onUp = () => {
+  const onPointerUp = (e: ReactPointerEvent) => {
     if (!drag.current) return;
+    e.stopPropagation();
     drag.current = null;
-    if (live.current) commit(live.current);
+    if (live.current) {
+      onCommitCrop?.(live.current, false);
+    }
   };
 
-  const bgUrl = highResBg ? bgAsset.reviewUrl || bgAsset.thumbUrl : bgAsset.reviewUrl || bgAsset.thumbUrl;
+  const displayCrop = activeCrop ?? crop;
   const aspectRatio = bgNatural ? `${bgNatural.w} / ${bgNatural.h}` : '16 / 10';
-  const placed = place(crop);
+  const placed = place(displayCrop);
   const isOverlay = layerMode === 'overlay';
+
+  // Exact page-space geometry for the InDesign-style ghost preview & aspect-locked corner handles while editing
+  const editGeom = (() => {
+    if (!editing || !shotUrl || !box || !placed || frameSize.w <= 0 || frameSize.h <= 0) return null;
+    const boxLeft = (box.x / 100) * frameSize.w;
+    const boxTop = (box.y / 100) * frameSize.h;
+    const boxW = (box.w / 100) * frameSize.w;
+    const boxH = (box.h / 100) * frameSize.h;
+    const ghostLeft = boxLeft + placed.left;
+    const ghostTop = boxTop + placed.top;
+    const ghostRight = ghostLeft + placed.w;
+    const ghostBottom = ghostTop + placed.h;
+    // Clamp handle positions cleanly inside the visible page frame so corners stay grabbable even at 600% zoom
+    const margin = 8;
+    const hLeft = Math.min(frameSize.w - margin, Math.max(margin, ghostLeft));
+    const hRight = Math.min(frameSize.w - margin, Math.max(margin, ghostRight));
+    const hTop = Math.min(frameSize.h - margin, Math.max(margin, ghostTop));
+    const hBottom = Math.min(frameSize.h - margin, Math.max(margin, ghostBottom));
+    return {
+      boxLeft,
+      boxTop,
+      boxW,
+      boxH,
+      ghostLeft,
+      ghostTop,
+      ghostW: placed.w,
+      ghostH: placed.h,
+      zoomPct: Math.round(placed.shown.zoom * 100),
+      handles: [
+        { corner: 'nw' as PhotoResizeCorner, x: hLeft, y: hTop },
+        { corner: 'ne' as PhotoResizeCorner, x: hRight, y: hTop },
+        { corner: 'sw' as PhotoResizeCorner, x: hLeft, y: hBottom },
+        { corner: 'se' as PhotoResizeCorner, x: hRight, y: hBottom },
+      ],
+    };
+  })();
 
   const templateImg = (
     <img
@@ -272,15 +452,15 @@ export function CompositePageFrame({
         width: `${box.w}%`,
         height: `${box.h}%`,
       }}
-      onPointerDown={onDown}
-      onPointerMove={onMove}
-      onPointerUp={onUp}
-      onPointerCancel={onUp}
+      onPointerDown={onBoxPanDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={onPointerUp}
+      onPointerCancel={onPointerUp}
       title={
         editing
           ? isOverlay
-            ? 'Drag to reposition photo behind PNG overlay · scroll to zoom'
-            : 'Drag to reposition photo · scroll to zoom inside layout box'
+            ? 'Drag to reposition photo behind PNG overlay · drag corners or scroll to resize (aspect locked)'
+            : 'Drag to reposition photo · drag corners or scroll to resize (aspect locked)'
           : undefined
       }
     >
@@ -306,6 +486,7 @@ export function CompositePageFrame({
 
   return (
     <div
+      ref={frameRef}
       className={[
         'comp-page-frame',
         isOverlay ? 'comp-page-frame-overlay' : 'comp-page-frame-bg',
@@ -327,6 +508,67 @@ export function CompositePageFrame({
           {templateImg}
           {photoBoxEl}
         </>
+      )}
+
+      {/* InDesign-style Ghost Uncropped Preview & Aspect-Locked Corner Resize Handles (Edit Mode Only) */}
+      {editGeom && shotUrl && (
+        <div className="comp-page-edit-overlay no-print">
+          <img
+            src={shotUrl}
+            alt=""
+            draggable={false}
+            className="comp-page-ghost-shot"
+            style={{
+              left: `${editGeom.ghostLeft}px`,
+              top: `${editGeom.ghostTop}px`,
+              width: `${editGeom.ghostW}px`,
+              height: `${editGeom.ghostH}px`,
+            }}
+          />
+          <div
+            className="comp-page-ghost-bounds"
+            style={{
+              left: `${editGeom.ghostLeft}px`,
+              top: `${editGeom.ghostTop}px`,
+              width: `${editGeom.ghostW}px`,
+              height: `${editGeom.ghostH}px`,
+            }}
+          />
+          <div
+            className="comp-page-box-cutout"
+            style={{
+              left: `${editGeom.boxLeft}px`,
+              top: `${editGeom.boxTop}px`,
+              width: `${editGeom.boxW}px`,
+              height: `${editGeom.boxH}px`,
+            }}
+            onPointerDown={onBoxPanDown}
+            onPointerMove={onPointerMove}
+            onPointerUp={onPointerUp}
+            onPointerCancel={onPointerUp}
+          />
+          <span
+            className="comp-page-zoom-hud"
+            style={{
+              left: `${Math.min(frameSize.w - 110, Math.max(6, editGeom.boxLeft + 6))}px`,
+              top: `${Math.max(6, editGeom.boxTop + 6)}px`,
+            }}
+          >
+            {editGeom.zoomPct}% · Locked
+          </span>
+          {editGeom.handles.map((h) => (
+            <div
+              key={h.corner}
+              className={`comp-page-resize-handle comp-page-resize-handle-${h.corner}`}
+              style={{ left: `${h.x}px`, top: `${h.y}px` }}
+              onPointerDown={onCornerScaleDown}
+              onPointerMove={onPointerMove}
+              onPointerUp={onPointerUp}
+              onPointerCancel={onPointerUp}
+              title="Drag corner to resize photo (aspect ratio locked)"
+            />
+          ))}
+        </div>
       )}
     </div>
   );
@@ -587,9 +829,14 @@ function SlotBoxEditorModal({
   const [box, setBox] = useState<SlotBox>(initialBox);
   const [layerMode, setLayerMode] = useState<SlotTemplateLayerMode>(initialLayerMode);
   const [showPhotoPreview, setShowPhotoPreview] = useState(true);
+  const wrapRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<BoxDragMode | null>(null);
   const backdropDownRef = useRef(false);
+
+  const bgNatW = bgAsset.width > 0 ? bgAsset.width : 16;
+  const bgNatH = bgAsset.height > 0 ? bgAsset.height : 10;
+  const fitted = useFittedBox(wrapRef, bgNatW, bgNatH, 28, 28);
 
   // If the user replaces the template image while the modal is open, keep layerMode synced to the newly detected mode.
   useEffect(() => {
@@ -700,7 +947,7 @@ function SlotBoxEditorModal({
   };
 
   const posTitle = `${prop.positionLabel.replace(/\s*#$/, '')} ${position}`;
-  const aspectRatio = bgAsset.width > 0 && bgAsset.height > 0 ? `${bgAsset.width} / ${bgAsset.height}` : '16 / 10';
+  const aspectRatio = `${bgNatW} / ${bgNatH}`;
 
   return (
     <div
@@ -794,11 +1041,11 @@ function SlotBoxEditorModal({
           </span>
         </div>
 
-        <div className="slot-box-stage-wrap">
+        <div ref={wrapRef} className="slot-box-stage-wrap">
           <div
             ref={stageRef}
             className="slot-box-stage"
-            style={{ aspectRatio }}
+            style={fitted ? { width: `${fitted.w}px`, height: `${fitted.h}px` } : { aspectRatio }}
             onPointerDown={onStageDown}
             onPointerMove={onStageMove}
             onPointerUp={onStageUp}

@@ -2525,11 +2525,13 @@ textarea.field {
   display: block;
   user-select: none;
 }
-/* Once the photo's size is known it is placed exactly — see placement(). */
-.lc-frame img.lc-placed {
+/* Once the photo's size is known it is placed proportionally — see placement(). NEVER squash (object-fit: cover). */
+.lc-frame img.lc-placed,
+.comp-page-box img.comp-page-shot.lc-placed {
   position: absolute;
-  max-width: none;
-  object-fit: fill;
+  max-width: none !important;
+  max-height: none !important;
+  object-fit: cover !important;
 }
 .lc-frame-editing {
   cursor: grab;
@@ -7870,8 +7872,8 @@ textarea.field {
 .slot-box-stage {
   position: relative;
   max-width: 100%;
-  max-height: 60vh;
-  width: 100%;
+  max-height: 100%;
+  flex-shrink: 0;
   cursor: crosshair;
   touch-action: none;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.6);
@@ -9186,4 +9188,234 @@ textarea.field {
   align-items: center;
   gap: 4px;
 }
+
+/* ============================================================================
+ * Aspect-Locked Resize & Crop Overlay (Ghost Uncropped Bounds + Corner Handles)
+ * ============================================================================ */
+
+.comp-page-edit-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.comp-page-ghost-shot {
+  position: absolute;
+  max-width: none !important;
+  max-height: none !important;
+  object-fit: cover !important;
+  opacity: 0.28;
+  filter: saturate(0.8);
+  pointer-events: none;
+  user-select: none;
+}
+
+.comp-page-ghost-bounds {
+  position: absolute;
+  border: 1.5px dashed rgba(56, 189, 248, 0.85);
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+}
+
+.comp-page-box-cutout {
+  position: absolute;
+  border: 2px solid #38bdf8;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.8);
+  cursor: grab;
+  pointer-events: auto;
+  touch-action: none;
+}
+.comp-page-box-cutout:active {
+  cursor: grabbing;
+}
+
+.comp-page-zoom-hud {
+  position: absolute;
+  z-index: 7;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: rgba(9, 11, 13, 0.88);
+  border: 1px solid rgba(56, 189, 248, 0.65);
+  color: #e0f2fe;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.55);
+}
+
+.lc-plain-zoom-hud {
+  left: 8px;
+  bottom: 8px;
+}
+
+.comp-page-resize-handle {
+  position: absolute;
+  z-index: 8;
+  width: 14px;
+  height: 14px;
+  transform: translate(-50%, -50%);
+  border-radius: 3px;
+  background: #38bdf8;
+  border: 2px solid #090b0d;
+  box-shadow: 0 1px 5px rgba(0, 0, 0, 0.75);
+  pointer-events: auto;
+  touch-action: none;
+  transition: transform 0.08s ease, background 0.1s ease;
+}
+.comp-page-resize-handle:hover {
+  background: #ffffff;
+  transform: translate(-50%, -50%) scale(1.18);
+}
+.comp-page-resize-handle-nw,
+.comp-page-resize-handle-se {
+  cursor: nwse-resize;
+}
+.comp-page-resize-handle-ne,
+.comp-page-resize-handle-sw {
+  cursor: nesw-resize;
+}
+
+.lc-action-btn-accent {
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #bae6fd;
+}
+
+/* Studio Resize / Crop bar beneath LayoutCard and in ShotReviewModal */
+.lc-crop-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 9px;
+  border-radius: 6px;
+  background: var(--chrome-900);
+  border: 1px solid rgba(56, 189, 248, 0.5);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+}
+.lc-crop-bar-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.lc-crop-bar-top input[type='range'] {
+  flex: 1;
+  min-width: 60px;
+}
+.lc-crop-bar-bottom {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.lc-crop-pct {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(56, 189, 248, 0.16);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: #bae6fd;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.lc-crop-step-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 4px;
+  border: 1px solid var(--chrome-600);
+  background: var(--chrome-850);
+  color: var(--chrome-100);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+}
+.lc-crop-step-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--chrome-750);
+}
+.lc-crop-step-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.lc-crop-presets {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-wrap: wrap;
+}
+.lc-crop-preset-btn {
+  padding: 2px 5px;
+  border-radius: 3px;
+  border: 1px solid var(--chrome-700);
+  background: var(--chrome-850);
+  color: var(--chrome-300);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.lc-crop-preset-btn:hover {
+  border-color: var(--chrome-500);
+  color: #ffffff;
+}
+.lc-crop-preset-btn.is-active {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: #38bdf8;
+  color: #e0f2fe;
+}
+.lc-crop-hint {
+  font-size: 10px;
+  line-height: 1.25;
+}
+
+.lc-crop-quick-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--chrome-600);
+  background: var(--chrome-850);
+  color: var(--chrome-200);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.lc-crop-quick-btn:hover {
+  border-color: #38bdf8;
+  color: #e0f2fe;
+  background: rgba(56, 189, 248, 0.14);
+}
+.lc-crop-quick-btn.is-zoomed {
+  border-color: rgba(56, 189, 248, 0.6);
+  background: rgba(56, 189, 248, 0.16);
+  color: #bae6fd;
+}
+
+.srm-comp-frame {
+  flex-shrink: 0;
+}
+.srm-crop-bar {
+  flex-wrap: wrap;
+}
+.srm-crop-bar input[type='range'] {
+  width: 140px;
+}
+
 

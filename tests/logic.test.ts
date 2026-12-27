@@ -7,6 +7,7 @@
  * Run with `npm run test:logic` (bundled by scripts/test-logic.mjs).
  */
 import {
+  MAX_CROP_ZOOM,
   SCHEMA_VERSION,
   defaultProperties,
   effectiveElvisAsset,
@@ -63,7 +64,7 @@ import {
 } from '@/lib/opticplanImport';
 import { io, linkShot, lookupAsset, shareProject, syncNow, unlinkShot, useSyncStore } from '@/lib/elvis/autoSync';
 import { mergePhotos, mergeShared, photosPayload, sharedPayload } from '@/lib/elvis/sharedFile';
-import { shotOutlineStatus } from '@/components/layout/SlotPagePreview';
+import { placement, shotOutlineStatus } from '@/components/layout/SlotPagePreview';
 import { matchesLayoutSearch } from '@/components/layout/LayoutView';
 import { packDelta, unpackDelta } from '@/lib/projectFiles';
 import {
@@ -508,7 +509,7 @@ async function main() {
     store().setField(c, 'mag.crop', { x: 30, y: 40, zoom: 2.5 });
     check('a crop is kept on that property’s track', canonical(store().doc.rows[c].tracks.mag.crop) === canonical({ x: 30, y: 40, zoom: 2.5 }) && store().doc.rows[c].tracks.pr?.crop == null);
     store().setField(c, 'mag.crop', { x: 500, y: -3, zoom: 99 });
-    check('…kept in range', canonical(store().doc.rows[c].tracks.mag.crop) === canonical({ x: 100, y: 0, zoom: 4 }));
+    check('…kept in range', canonical(store().doc.rows[c].tracks.mag.crop) === canonical({ x: 100, y: 0, zoom: MAX_CROP_ZOOM }));
     store().setField(c, 'mag.crop', { x: 50, y: 50, zoom: 1 });
     check('…and resetting it means no crop', store().doc.rows[c].tracks.mag.crop === null);
 
@@ -1516,6 +1517,55 @@ async function main() {
     check(
       'unlinkRow(..., "mag") clears Magazine Elvis override while keeping Press release linked',
       unlinkedMag.tracks.mag.elvisAssetId === '' && unlinkedMag.elvisAssetId === 'A_PR',
+    );
+  }
+
+  // Aspect-ratio lock & >100% magazine cropping for Selects and Alts inside Page Layouts
+  console.log('\nAspect-locked layout resizing (100%–600%) for Selects & Alts');
+  {
+    const cases: Array<{ label: string; frameW: number; frameH: number; natW: number; natH: number; zoom: number; x: number; y: number }> = [
+      { label: 'landscape photo in tall portrait magazine column @ 100%', frameW: 160, frameH: 320, natW: 3000, natH: 2000, zoom: 1, x: 50, y: 50 },
+      { label: 'landscape photo in tall portrait magazine column @ 250%', frameW: 160, frameH: 320, natW: 3000, natH: 2000, zoom: 2.5, x: 20, y: 75 },
+      { label: 'portrait photo in wide 2-page spread opening @ 100%', frameW: 480, frameH: 220, natW: 2000, natH: 3000, zoom: 1, x: 50, y: 30 },
+      { label: 'portrait photo in wide 2-page spread opening @ 550%', frameW: 480, frameH: 220, natW: 2000, natH: 3000, zoom: 5.5, x: 80, y: 15 },
+      { label: 'square shot zoomed to MAX_CROP_ZOOM (600%)', frameW: 240, frameH: 180, natW: 1500, natH: 1500, zoom: MAX_CROP_ZOOM, x: 10, y: 90 },
+    ];
+    for (const tc of cases) {
+      const p = placement({ x: tc.x, y: tc.y, zoom: tc.zoom }, tc.frameW, tc.frameH, tc.natW, tc.natH);
+      const natRatio = tc.natW / tc.natH;
+      const placedRatio = p.w / p.h;
+      const ratioPreserved = Math.abs(placedRatio - natRatio) < 1e-6;
+      const coversOpening = p.w >= tc.frameW - 1e-6 && p.h >= tc.frameH - 1e-6;
+      const noBlankEdge = p.left <= 1e-6 && p.top <= 1e-6 && p.left + p.w >= tc.frameW - 1e-6 && p.top + p.h >= tc.frameH - 1e-6;
+      check(
+        `placement locks exact aspect ratio & covers opening (${tc.label})`,
+        ratioPreserved && coversOpening && noBlankEdge && p.shown.zoom === tc.zoom,
+        { natRatio, placedRatio, p },
+      );
+    }
+
+    // Independent >100% crops on a Main Select and its Alt sharing the same slot Page Layout
+    const s = useTrackerStore.getState();
+    s.newProject();
+    const selAsset = fakeAsset('02C5100_main.jpg', new Uint8Array([7, 8, 9]));
+    const altAsset = fakeAsset('02C5101_alt.jpg', new Uint8Array([10, 11, 12]));
+    const pageTpl = fakeAsset('Spread_05_bg.jpg', new Uint8Array([13, 14, 15]));
+    const [selId] = s.addRowsFromAssets([selAsset], { propIds: ['mag'], position: '5', shotNums: ['02C5100'] });
+    s.setSlotTemplate('mag', '5', { image: pageTpl, box: { x: 52, y: 8, w: 42, h: 84 }, layerMode: 'background' });
+    const altId = s.duplicateRowAsAlt(selId, 'mag')!;
+    s.assignImage(altId, altAsset);
+    s.setField(selId, 'mag.crop', { x: 35, y: 40, zoom: 1.85 });
+    s.setField(altId, 'mag.crop', { x: 68, y: 25, zoom: 5.2 });
+    const d = useTrackerStore.getState().doc;
+    check(
+      'Select and Alt in the same page-layout slot hold independent aspect-locked crops up to 600%',
+      d.rows[selId].tracks.mag.position === '5' &&
+        d.rows[altId].tracks.mag.position === '5' &&
+        d.rows[altId].tracks.mag.selectType === 'alt' &&
+        d.rows[selId].tracks.mag.crop?.zoom === 1.85 &&
+        d.rows[altId].tracks.mag.crop?.zoom === 5.2 &&
+        Boolean(d.slotTemplates[slotTemplateKey('mag', '5')]?.box),
+      { selCrop: d.rows[selId].tracks.mag.crop, altCrop: d.rows[altId].tracks.mag.crop },
     );
   }
 

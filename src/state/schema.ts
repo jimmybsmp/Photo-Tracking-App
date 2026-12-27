@@ -280,7 +280,7 @@ export interface Crop {
   zoom: number;
 }
 
-export const MAX_CROP_ZOOM = 4;
+export const MAX_CROP_ZOOM = 6;
 
 /** A crop from anywhere, kept in range — or null for "no crop". */
 export function normalizeCrop(raw: unknown): Crop | null {

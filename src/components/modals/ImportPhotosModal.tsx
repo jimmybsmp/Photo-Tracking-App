@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { useTrackerStore } from '@/state/useTrackerStore';
 import { useUiStore } from '@/state/ui';
 import { propertyStyle } from '@/state/properties';
-import { trackOf } from '@/state/schema';
+import { slotTemplateKey, trackOf } from '@/state/schema';
 import { useProperties } from '@/components/ui/hooks';
 import { useFileImport } from '@/components/grid/useFileImport';
 import { extractShotNumber } from '@/lib/images';
@@ -119,10 +119,11 @@ export function ImportPhotosModal() {
     if (!pending || submitting) return;
     setSubmitting(true);
     try {
+      const trimmedPos = position.trim();
       const createdIds = await importFiles(pending.files, {
         propIds: selectedPropIds,
         selectType: 'main',
-        position: position.trim(),
+        position: trimmedPos,
         shotNums: shotNums.map((s) => s.trim()),
       });
       const targetSide = selectedPropIds[0] ?? properties[0]?.id ?? null;
@@ -131,6 +132,13 @@ export function ImportPhotosModal() {
       }
       if (createdIds && createdIds.length > 0 && targetSide) {
         setFocusedShot({ rowId: createdIds[0], side: targetSide });
+        if (createdIds.length === 1 && trimmedPos) {
+          const latestDoc = useTrackerStore.getState().doc;
+          const tpl = latestDoc.slotTemplates?.[slotTemplateKey(targetSide, trimmedPos)];
+          if (tpl?.imageHash && latestDoc.assets[tpl.imageHash] && tpl.box) {
+            useUiStore.getState().setCropEditTarget({ rowId: createdIds[0], side: targetSide });
+          }
+        }
       }
     } catch (err) {
       toast(
@@ -174,7 +182,20 @@ export function ImportPhotosModal() {
           const file = e.target.files?.[0];
           const rowId = targetAltRowRef.current;
           if (file && rowId) {
-            void importInto(rowId, file);
+            void (async () => {
+              await importInto(rowId, file);
+              const latestDoc = useTrackerStore.getState().doc;
+              const row = latestDoc.rows[rowId];
+              const activeProp = useUiStore.getState().activePropertyId;
+              if (row && activeProp && row.tracks[activeProp]?.on) {
+                const pos = trackOf(row, activeProp).position.trim();
+                const tpl = pos ? latestDoc.slotTemplates?.[slotTemplateKey(activeProp, pos)] : undefined;
+                if (tpl?.imageHash && latestDoc.assets[tpl.imageHash] && tpl.box) {
+                  useUiStore.getState().setFocusedShot({ rowId, side: activeProp });
+                  useUiStore.getState().setCropEditTarget({ rowId, side: activeProp });
+                }
+              }
+            })();
           }
           e.target.value = '';
         }}
