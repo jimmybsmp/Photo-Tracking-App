@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   release-mac:
-    runs-on: macos-14
+    runs-on: macos-latest
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
     steps:
