@@ -9418,4 +9418,259 @@ textarea.field {
   width: 140px;
 }
 
+/* ============================================================================
+ * Bulk Shift / Renumber Slides & Spreads Modal + Slot Insert Trigger
+ * ============================================================================ */
+
+.layout-head-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.layout-renumber-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-color: var(--chrome-600);
+  background: var(--chrome-800);
+  color: var(--chrome-100);
+  white-space: nowrap;
+}
+.layout-renumber-btn:hover {
+  border-color: var(--prop, var(--accent));
+  color: #ffffff;
+  background: color-mix(in srgb, var(--prop, var(--accent)) 18%, var(--chrome-800));
+}
+
+.slot-insert-before-btn {
+  margin-top: 2px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px dashed var(--chrome-600);
+  background: transparent;
+  color: var(--chrome-300);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.12s, color 0.12s, background 0.12s;
+}
+.slot-insert-before-btn:hover {
+  border-color: var(--prop, var(--accent));
+  color: #ffffff;
+  background: color-mix(in srgb, var(--prop, var(--accent)) 16%, var(--chrome-850));
+}
+
+.renumber-modal {
+  width: min(620px, 94vw);
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+  border-top: 3px solid var(--prop, var(--accent));
+}
+
+.renumber-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.renumber-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow-y: auto;
+}
+
+.renumber-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--chrome-900);
+  border: 1px solid var(--chrome-750);
+}
+
+.renumber-grid {
+  display: grid;
+  grid-template-columns: minmax(120px, 1fr) minmax(130px, 1fr) minmax(210px, 1.4fr);
+  gap: 10px;
+  align-items: end;
+}
+
+.renumber-grid-2 {
+  display: grid;
+  grid-template-columns: minmax(140px, 1fr) minmax(240px, 1.5fr);
+  gap: 12px;
+  align-items: end;
+}
+
+@media (max-width: 600px) {
+  .renumber-grid,
+  .renumber-grid-2 {
+    grid-template-columns: 1fr;
+  }
+}
+
+.renumber-delta-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.renumber-quick-deltas {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.renumber-delta-input {
+  width: 66px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-weight: 700;
+}
+
+.renumber-checkbox {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--chrome-200);
+  cursor: pointer;
+}
+
+.renumber-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.renumber-alert svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+.renumber-alert-bad {
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.5);
+  color: #fecaca;
+}
+.renumber-alert-warn {
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.5);
+  color: #fde68a;
+}
+
+.renumber-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--chrome-950);
+  border: 1px solid var(--chrome-750);
+}
+
+.renumber-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--chrome-300);
+}
+
+.renumber-preview-empty {
+  padding: 16px 8px;
+  text-align: center;
+}
+
+.renumber-preview-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.renumber-preview-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 5px;
+  background: var(--chrome-900);
+  border: 1px solid var(--chrome-800);
+  font-size: 12px;
+}
+
+.renumber-preview-row.is-new-slot {
+  background: rgba(56, 189, 248, 0.09);
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
+.renumber-pos-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.renumber-pos-badge.is-before {
+  background: var(--chrome-800);
+  color: var(--chrome-300);
+  border: 1px solid var(--chrome-700);
+}
+.renumber-pos-badge.is-after {
+  background: color-mix(in srgb, var(--prop, var(--accent)) 22%, var(--chrome-900));
+  color: #ffffff;
+  border: 1px solid var(--prop, var(--accent));
+}
+.renumber-pos-badge.is-new {
+  background: rgba(56, 189, 248, 0.22);
+  color: #bae6fd;
+  border: 1px solid rgba(56, 189, 248, 0.55);
+}
+
+.renumber-arrow {
+  color: var(--chrome-400);
+  flex-shrink: 0;
+}
+
+.renumber-row-counts {
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.renumber-tpl-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(124, 58, 237, 0.2);
+  border: 1px solid rgba(167, 139, 250, 0.45);
+  color: #ddd6fe;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+
 

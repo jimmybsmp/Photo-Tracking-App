@@ -322,6 +322,16 @@ export function TrackerSheet() {
   return (
     <div className="view-col">
       <FilterBar shown={visible.length} total={rowIds.length}>
+        {focusedProp && (
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => useUiStore.getState().openRenumber({ side: focusedProp.id })}
+            title={`Shift ${posLabelSingular.toLowerCase()} numbers (+1, -1, etc.) or close gaps in ${focusedProp.name}`}
+          >
+            ↕ Shift / Renumber…
+          </button>
+        )}
         {sort.key !== 'order' && (
           <button className="btn btn-ghost" onClick={() => setSort({ key: 'order', asc: true })}>
             Original order

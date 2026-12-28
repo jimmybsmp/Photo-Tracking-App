@@ -37,6 +37,7 @@ import { PropertiesDialog } from '@/components/properties/PropertiesDialog';
 import { QcMarkupModal } from '@/components/modals/QcMarkupModal';
 import { ImportPhotosModal } from '@/components/modals/ImportPhotosModal';
 import { ShotReviewModal } from '@/components/modals/ShotReviewModal';
+import { RenumberSlotsModal } from '@/components/modals/RenumberSlotsModal';
 import { ExecutiveNotificationsHost } from '@/components/shell/ExecutiveNotifications';
 
 const STANDARD_VIEW_SHORTCUTS: ViewMode[] = ['layout', 'overview'];
@@ -50,6 +51,7 @@ export default function App() {
   const setView = useTrackerStore((s) => s.setView);
   const activeRowId = useTrackerStore((s) => s.activeRowId);
   const revision = useTrackerStore((s) => s.revision);
+  const docProperties = useTrackerStore((s) => s.doc.properties);
   const identity = useIdentity();
   const isAdmin = identity?.role === 'admin';
 
@@ -66,6 +68,9 @@ export default function App() {
   const notifyExecTarget = useUiStore((s) => s.notifyExecTarget);
   const notificationDrawerOpen = useUiStore((s) => s.notificationDrawerOpen);
   const pendingPhotoImport = useUiStore((s) => s.pendingPhotoImport);
+  const renumberTarget = useUiStore((s) => s.renumberTarget);
+  const closeRenumber = useUiStore((s) => s.closeRenumber);
+  const renumberProp = renumberTarget ? docProperties[renumberTarget.side] : undefined;
 
   const modalOpen =
     elvisOpen ||
@@ -76,6 +81,7 @@ export default function App() {
     Boolean(qcMarkupTarget) ||
     Boolean(notifyExecTarget) ||
     Boolean(pendingPhotoImport) ||
+    Boolean(renumberTarget) ||
     notificationDrawerOpen;
 
   useEffect(() => startHistory(), []);
@@ -396,6 +402,15 @@ export default function App() {
       {qcMarkupTarget && <QcMarkupModal />}
       <ImportPhotosModal />
       {propertiesOpen && <PropertiesDialog onClose={closeProperties} />}
+      {renumberTarget && renumberProp && (
+        <RenumberSlotsModal
+          prop={renumberProp}
+          initialFrom={renumberTarget.initialFrom}
+          initialDelta={renumberTarget.initialDelta}
+          initialCreateBlank={renumberTarget.initialCreateBlank}
+          onClose={closeRenumber}
+        />
+      )}
       <ExecutiveNotificationsHost />
       <RetoucherDatalist />
       <Toasts />

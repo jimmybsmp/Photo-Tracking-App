@@ -66,6 +66,7 @@ import { io, linkShot, lookupAsset, shareProject, syncNow, unlinkShot, useSyncSt
 import { mergePhotos, mergeShared, photosPayload, sharedPayload } from '@/lib/elvis/sharedFile';
 import { placement, shotOutlineStatus } from '@/components/layout/SlotPagePreview';
 import { matchesLayoutSearch } from '@/components/layout/LayoutView';
+import { planPositionRenumber, shiftPositionString } from '@/lib/renumber';
 import { packDelta, unpackDelta } from '@/lib/projectFiles';
 import {
   analyzeDocument,
@@ -1566,6 +1567,140 @@ async function main() {
         d.rows[altId].tracks.mag.crop?.zoom === 5.2 &&
         Boolean(d.slotTemplates[slotTemplateKey('mag', '5')]?.box),
       { selCrop: d.rows[selId].tracks.mag.crop, altCrop: d.rows[altId].tracks.mag.crop },
+    );
+  }
+
+  // Bulk Shift & Close-Gaps Slide/Spread Renumbering (+ moving Page Layout templates & single-step Undo)
+  console.log('\nBulk slide/spread shift & gap-closing renumber');
+  {
+    check(
+      'shiftPositionString handles plain numbers, zero-padding, lettered sub-slots, ranges, prefixes, non-numeric labels, and < 1 guard',
+      shiftPositionString('1', 1) === '2' &&
+        shiftPositionString('09', 1) === '10' &&
+        shiftPositionString('02', 1) === '03' &&
+        shiftPositionString('4A', 1) === '5A' &&
+        shiftPositionString('4B', 1) === '5B' &&
+        shiftPositionString('2-3', 2) === '4-5' &&
+        shiftPositionString('Slide 1', 1) === 'Slide 2' &&
+        shiftPositionString('Cover', 1) === null &&
+        shiftPositionString('1', -1) === null,
+    );
+
+    const s = useTrackerStore.getState();
+    s.newProject();
+    const a1 = fakeAsset('02C7001.jpg', new Uint8Array([101, 1]));
+    const a2 = fakeAsset('02C7002.jpg', new Uint8Array([102, 2]));
+    const a3 = fakeAsset('02C7003.jpg', new Uint8Array([103, 3]));
+    const aCover = fakeAsset('02C7004_cover.jpg', new Uint8Array([104, 4]));
+    const tpl1 = fakeAsset('PR_Slide1_tpl.jpg', new Uint8Array([201, 11]));
+    const tpl2 = fakeAsset('PR_Slide2_tpl.jpg', new Uint8Array([202, 12]));
+
+    // Build Press release slides: Slide 1 (Select + Alt + template), Slide 2 (Select + template), Slide 4A (Select), Cover (non-numeric)
+    // Also place r1 on Magazine Spread 1 to prove shifting Press release NEVER alters Magazine!
+    const [r1] = s.addRowsFromAssets([a1], { propIds: ['pr', 'mag'], position: '1', shotNums: ['02C7001'] });
+    const r1Alt = s.duplicateRowAsAlt(r1, 'pr')!;
+    const [r2] = s.addRowsFromAssets([a2], { propIds: ['pr'], position: '2', shotNums: ['02C7002'] });
+    const [r4a] = s.addRowsFromAssets([a3], { propIds: ['pr'], position: '4A', shotNums: ['02C7003'] });
+    const [rCover] = s.addRowsFromAssets([aCover], { propIds: ['pr'], position: 'Cover', shotNums: ['02C7004'] });
+
+    s.setSlotTemplate('pr', '1', { image: tpl1, box: { x: 10, y: 10, w: 80, h: 80 }, layerMode: 'background' });
+    s.setSlotTemplate('pr', '2', { image: tpl2, box: { x: 20, y: 15, w: 60, h: 70 }, layerMode: 'overlay' });
+
+    const beforeShift = useTrackerStore.getState().doc;
+    await tick();
+
+    // Shift all Press release slides >= 1 by +1 and insert a blank Select at Slide 1
+    const shiftRes = s.renumberPropertyPositions('pr', { mode: 'shift', from: 1, delta: 1, createBlankAt: '1' });
+    const afterShift = useTrackerStore.getState().doc;
+
+    check(
+      'renumberPropertyPositions(+1 from 1) shifts Selects, Alts, and lettered slots on PR while leaving Magazine and Cover untouched',
+      shiftRes.rowsChanged === 4 &&
+        shiftRes.templatesMoved === 2 &&
+        Boolean(shiftRes.createdRowId) &&
+        afterShift.rows[r1].tracks.pr.position === '2' &&
+        afterShift.rows[r1Alt].tracks.pr.position === '2' &&
+        afterShift.rows[r2].tracks.pr.position === '3' &&
+        afterShift.rows[r4a].tracks.pr.position === '5A' &&
+        afterShift.rows[rCover].tracks.pr.position === 'Cover' &&
+        afterShift.rows[r1].tracks.mag.position === '1' &&
+        afterShift.rows[shiftRes.createdRowId!].tracks.pr.position === '1',
+      {
+        shiftRes,
+        r1Pr: afterShift.rows[r1].tracks.pr.position,
+        r1Mag: afterShift.rows[r1].tracks.mag.position,
+        r2Pr: afterShift.rows[r2].tracks.pr.position,
+        r4aPr: afterShift.rows[r4a].tracks.pr.position,
+      },
+    );
+
+    check(
+      'slotTemplates shift atomically without overwriting each other (1->2, 2->3) and tombstone vacated Slide 1',
+      afterShift.slotTemplates[slotTemplateKey('pr', '1')]?.imageHash === '' &&
+        afterShift.slotTemplates[slotTemplateKey('pr', '2')]?.imageHash === tpl1.hash &&
+        afterShift.slotTemplates[slotTemplateKey('pr', '3')]?.imageHash === tpl2.hash &&
+        afterShift.slotTemplates[slotTemplateKey('pr', '3')]?.layerMode === 'overlay' &&
+        Boolean(afterShift.assets[tpl1.hash]) &&
+        Boolean(afterShift.assets[tpl2.hash]),
+      afterShift.slotTemplates,
+    );
+
+    // Delta sync propagates shifted positions & moved/tombstoned templates cleanly to remote Macs
+    const shiftDelta = buildDelta(afterShift, beforeShift);
+    const mergedShift = mergeDelta(beforeShift, shiftDelta);
+    check(
+      'delta sync propagates shifted positions and moved/tombstoned slotTemplates to other sites',
+      mergedShift.doc.rows[r1].tracks.pr.position === '2' &&
+        mergedShift.doc.rows[r2].tracks.pr.position === '3' &&
+        mergedShift.doc.rows[r4a].tracks.pr.position === '5A' &&
+        mergedShift.doc.slotTemplates[slotTemplateKey('pr', '1')]?.imageHash === '' &&
+        mergedShift.doc.slotTemplates[slotTemplateKey('pr', '2')]?.imageHash === tpl1.hash &&
+        mergedShift.doc.slotTemplates[slotTemplateKey('pr', '3')]?.imageHash === tpl2.hash,
+    );
+
+    // Single-step Undo (⌘Z) reverts ALL shifted shots, templates, and the new blank slide in one action
+    undo();
+    const afterUndo = useTrackerStore.getState().doc;
+    check(
+      'single undo() reverts the entire bulk shift, moved templates, and created blank slot',
+      afterUndo.rows[r1].tracks.pr.position === '1' &&
+        afterUndo.rows[r2].tracks.pr.position === '2' &&
+        afterUndo.rows[r4a].tracks.pr.position === '4A' &&
+        !afterUndo.rows[shiftRes.createdRowId!] &&
+        afterUndo.slotTemplates[slotTemplateKey('pr', '1')]?.imageHash === tpl1.hash &&
+        afterUndo.slotTemplates[slotTemplateKey('pr', '2')]?.imageHash === tpl2.hash,
+    );
+
+    // Validation catches below-1 shifts and collisions
+    const badPlan = planPositionRenumber(afterUndo, 'pr', { mode: 'shift', from: 1, delta: -1 });
+    const collidePlan = planPositionRenumber(afterUndo, 'pr', { mode: 'shift', from: 2, delta: -1 });
+    check(
+      'planPositionRenumber blocks shifting Slide 1 below 1 and detects slot collisions cleanly',
+      badPlan.belowMinErrors.length > 0 && collidePlan.collisions.length === 1 && collidePlan.collisions[0].targetPos === '1',
+      { badPlan: badPlan.belowMinErrors, collisions: collidePlan.collisions },
+    );
+
+    // Close Gaps mode packs 1, 2, 4A -> 1, 2, 3A (and keeps 4A + 4B grouped on 3A + 3B)
+    const [r4b] = s.addRowsFromAssets([fakeAsset('02C7005.jpg', new Uint8Array([105, 5]))], {
+      propIds: ['pr'],
+      position: '4B',
+      shotNums: ['02C7005'],
+    });
+    await tick();
+    const compactRes = s.renumberPropertyPositions('pr', { mode: 'compact', startAt: 1, step: 1 });
+    const afterCompact = useTrackerStore.getState().doc;
+    check(
+      'Close Gaps mode packs 1, 2, 4A, 4B -> 1, 2, 3A, 3B while keeping sub-letters grouped and Cover intact',
+      compactRes.rowsChanged === 2 &&
+        afterCompact.rows[r1].tracks.pr.position === '1' &&
+        afterCompact.rows[r2].tracks.pr.position === '2' &&
+        afterCompact.rows[r4a].tracks.pr.position === '3A' &&
+        afterCompact.rows[r4b].tracks.pr.position === '3B' &&
+        afterCompact.rows[rCover].tracks.pr.position === 'Cover',
+      {
+        r4a: afterCompact.rows[r4a].tracks.pr.position,
+        r4b: afterCompact.rows[r4b].tracks.pr.position,
+      },
     );
   }
 

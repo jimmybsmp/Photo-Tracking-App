@@ -3,6 +3,7 @@ import { newId } from '@/lib/compat';
 import { getDeviceId } from '@/lib/deviceId';
 import { getIdentity, stampNow } from '@/lib/identity';
 import { extractShotNumber } from '@/lib/images';
+import { planPositionRenumber, type RenumberOptions } from '@/lib/renumber';
 import { resetHistory } from './history';
 import { activeSides, defaultFilters, type Filters } from './selectors';
 import { allProperties, newProperty, propertyList } from './properties';
@@ -212,6 +213,17 @@ interface TrackerStore extends UiState {
     patch: { image?: AssetMeta; box?: SlotBox | null; layerMode?: SlotTemplateLayerMode; clear?: boolean },
     options?: { typing?: boolean },
   ) => void;
+
+  /**
+   * Atomically shift or compact slide/spread numbers on a single property —
+   * moving all Main Selects, Alt shots, and slot Page Layout templates together
+   * in one undoable step (⌘Z) and optionally inserting a blank Select at the
+   * newly opened slot.
+   */
+  renumberPropertyPositions: (
+    side: Side,
+    options: RenumberOptions & { createBlankAt?: string },
+  ) => { rowsChanged: number; templatesMoved: number; createdRowId: string | null };
 
   /** Add or remove custom team rules in the Pre-QC Retoucher Watchlist. */
   addWatchlistRule: (rule: string) => void;
@@ -1319,6 +1331,80 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
           lastEdit: options?.typing ? { key: `slotTemplate:${key}:box`, at: Date.now() } : uniqueEdit(),
         };
       }),
+
+    renumberPropertyPositions: (side, options) => {
+      let summary = { rowsChanged: 0, templatesMoved: 0, createdRowId: null as string | null };
+      if (!side) return summary;
+      const stamp = stampNow();
+      set((s) => {
+        const plan = planPositionRenumber(s.doc, side, options);
+        if (plan.belowMinErrors.length > 0) return s;
+
+        const blankPos = options.createBlankAt?.trim() ?? '';
+        if (plan.rowUpdates.length === 0 && plan.templateMoves.length === 0 && !blankPos) {
+          return s;
+        }
+
+        const nextRows = { ...s.doc.rows };
+        for (const u of plan.rowUpdates) {
+          const row = nextRows[u.rowId];
+          if (!row) continue;
+          nextRows[u.rowId] = touchRowField(row, trackPath(side, 'position'), u.newPos, stamp);
+        }
+
+        // Move slotTemplates cleanly without collisions: collect originals first, tombstone vacated slots, write incoming.
+        let nextTemplates = s.doc.slotTemplates ?? {};
+        if (plan.templateMoves.length > 0) {
+          const original = s.doc.slotTemplates ?? {};
+          const incoming = new Map<string, SlotTemplate>();
+          for (const mv of plan.templateMoves) {
+            const src = original[mv.oldKey];
+            if (!src) continue;
+            incoming.set(mv.newKey, { ...src, t: stamp });
+          }
+          nextTemplates = { ...original };
+          for (const mv of plan.templateMoves) {
+            if (!incoming.has(mv.oldKey)) {
+              nextTemplates[mv.oldKey] = { imageHash: '', box: null, layerMode: 'background', t: stamp };
+            }
+          }
+          for (const [newKey, tpl] of incoming.entries()) {
+            nextTemplates[newKey] = tpl;
+          }
+        }
+
+        let nextRowIds = s.doc.rowIds;
+        let createdRowId: string | null = null;
+        if (blankPos) {
+          let blank = makeRow();
+          blank = touchRowField(blank, trackPath(side, 'on'), true, stamp);
+          blank = touchRowField(blank, trackPath(side, 'selectType'), 'main', stamp);
+          blank = touchRowField(blank, trackPath(side, 'position'), blankPos, stamp);
+          nextRows[blank.id] = blank;
+          nextRowIds = [blank.id, ...s.doc.rowIds];
+          createdRowId = blank.id;
+        }
+
+        const nextDoc = pruneUnusedAssets({
+          ...s.doc,
+          rows: nextRows,
+          rowIds: nextRowIds,
+          slotTemplates: nextTemplates,
+        });
+
+        summary = {
+          rowsChanged: plan.rowUpdates.length,
+          templatesMoved: plan.templateMoves.length,
+          createdRowId,
+        };
+        return {
+          doc: nextDoc,
+          revision: s.revision + 1,
+          lastEdit: uniqueEdit(),
+        };
+      });
+      return summary;
+    },
 
     addWatchlistRule: (rule) =>
       set((s) => {

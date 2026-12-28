@@ -22,6 +22,13 @@ export interface PendingPhotoImport {
   defaultPosition: string;
 }
 
+export interface RenumberTarget {
+  side: string;
+  initialFrom?: number | null;
+  initialDelta?: number;
+  initialCreateBlank?: boolean;
+}
+
 interface UiStore {
   /** Currently focused property id across Layout and Sheet views. */
   activePropertyId: string | null;
@@ -58,6 +65,10 @@ interface UiStore {
   /** Shot card currently in interactive aspect-locked Resize / Crop mode on the Layout page. */
   cropEditTarget: { rowId: string; side: string } | null;
   setCropEditTarget: (target: { rowId: string; side: string } | null) => void;
+  /** Open the bulk Shift / Renumber Slides modal for a property. */
+  renumberTarget: RenumberTarget | null;
+  openRenumber: (target: RenumberTarget) => void;
+  closeRenumber: () => void;
 }
 
 export const useUiStore = create<UiStore>((set, get) => ({
@@ -106,4 +117,7 @@ export const useUiStore = create<UiStore>((set, get) => ({
   requestAltPhotoPicker: (rowId) => set({ pendingAltPhotoRowId: rowId }),
   cropEditTarget: null,
   setCropEditTarget: (target) => set({ cropEditTarget: target }),
+  renumberTarget: null,
+  openRenumber: (target) => set({ renumberTarget: target }),
+  closeRenumber: () => set({ renumberTarget: null }),
 }));

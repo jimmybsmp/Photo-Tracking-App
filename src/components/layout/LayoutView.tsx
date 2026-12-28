@@ -9,6 +9,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import {
+  ArrowUpDown,
   Bell,
   Columns2,
   Crop as CropIcon,
@@ -52,6 +53,7 @@ import {
   type SlotTemplateLayerMode,
 } from '@/state/schema';
 import { stampTime } from '@/lib/format';
+import { parsePositionNumber } from '@/lib/renumber';
 import { useIdentity, useProperties, useRetouchers } from '@/components/ui/hooks';
 import { useFileImport } from '@/components/grid/useFileImport';
 import { ElvisLink } from '@/components/inspector/ElvisLink';
@@ -210,7 +212,7 @@ export function LayoutView() {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
         const ui = useUiStore.getState();
-        if (ui.fullScreenTarget || ui.qcMarkupTarget || ui.propertiesOpen || ui.pendingPhotoImport) return;
+        if (ui.fullScreenTarget || ui.qcMarkupTarget || ui.propertiesOpen || ui.pendingPhotoImport || ui.renumberTarget) return;
         e.preventDefault();
         searchInputRef.current?.focus();
         searchInputRef.current?.select();
@@ -542,10 +544,23 @@ export function LayoutView() {
                 Click any photo to edit in-place · Press <kbd>Space</kbd> for full screen · Drop photos anywhere
               </span>
             </div>
-            <span className="layout-legend">
-              <span className="select-badge select-badge-main">Main Selects ({totalMains})</span>
-              <span className="select-badge select-badge-alt">Alt Shots ({totalAlts})</span>
-            </span>
+            <div className="layout-head-right">
+              {placed.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-sm layout-renumber-btn no-print"
+                  onClick={() => useUiStore.getState().openRenumber({ side: prop.id })}
+                  title={`Shift all ${prop.positionLabel.replace(/\s*#$/, '').toLowerCase()} numbers (+1, -1, etc.) or close gaps in one click`}
+                >
+                  <ArrowUpDown size={12} />
+                  <span>Shift / Renumber…</span>
+                </button>
+              )}
+              <span className="layout-legend">
+                <span className="select-badge select-badge-main">Main Selects ({totalMains})</span>
+                <span className="select-badge select-badge-alt">Alt Shots ({totalAlts})</span>
+              </span>
+            </div>
           </header>
 
           {/* Cross-property search hits banner */}
@@ -616,6 +631,7 @@ export function LayoutView() {
               const slotKey = slot.position || '__unplaced__';
               const posLen = slot.position.length;
               const numSizeClass = posLen > 18 ? 'slot-num-xlong' : posLen > 5 ? 'slot-num-long' : '';
+              const parsedSlotNum = slot.position ? parsePositionNumber(slot.position) : null;
               const leadRowId = slot.mains[0] ?? slot.alts[0] ?? null;
               const slotRowIds = [...slot.mains, ...slot.alts];
 
@@ -679,6 +695,23 @@ export function LayoutView() {
                         <span className="muted small">
                           {slot.mains.length} sel · {slot.alts.length} alt
                         </span>
+                        {parsedSlotNum && (
+                          <button
+                            type="button"
+                            className="slot-insert-before-btn no-print"
+                            onClick={() =>
+                              useUiStore.getState().openRenumber({
+                                side: prop.id,
+                                initialFrom: parsedSlotNum.primary,
+                                initialDelta: 1,
+                                initialCreateBlank: true,
+                              })
+                            }
+                            title={`Insert a new ${prop.positionLabel.replace(/\s*#$/, '').toLowerCase()} here and shift ${slot.position}+ up by +1`}
+                          >
+                            + Insert before
+                          </button>
+                        )}
                       </>
                     ) : (
                       <>
