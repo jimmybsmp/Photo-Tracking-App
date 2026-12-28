@@ -6,7 +6,24 @@
  *
  * Run with `npm run test:logic` (bundled by scripts/test-logic.mjs).
  */
-import { SCHEMA_VERSION, defaultProperties, emptyDocument, migrate, trackOf, withLegacyFields, type AssetMeta, type ShotRow, type TrackerDocument } from '@/state/schema';
+import {
+  MAX_CROP_ZOOM,
+  SCHEMA_VERSION,
+  defaultProperties,
+  effectiveElvisAsset,
+  effectiveImageHash,
+  emptyDocument,
+  hasCustomPropertyAsset,
+  hasDistinctPropertyAssets,
+  migrate,
+  pruneUnusedAssets,
+  slotTemplateKey,
+  trackOf,
+  withLegacyFields,
+  type AssetMeta,
+  type ShotRow,
+  type TrackerDocument,
+} from '@/state/schema';
 import { propertyList } from '@/state/properties';
 import {
   activeSides,
@@ -30,11 +47,26 @@ import {
 import { createHash } from 'node:crypto';
 import { useTrackerStore } from '@/state/useTrackerStore';
 import { startHistory, undo } from '@/state/history';
-import { setIdentity } from '@/lib/identity';
+import { getIdentity, setIdentity } from '@/lib/identity';
 import { buildDelta, mergeDelta } from '@/lib/delta';
 import { normalizeElvisConfig, type ElvisConfig } from '@/lib/elvis/types';
+import {
+  applyPreviews,
+  highResPreviewCandidates,
+  linkRow,
+  linkedAssetIds,
+  unlinkRow,
+} from '@/lib/elvis/link';
+import {
+  buildOpticPlanStatusExport,
+  mergeOpticPlanPackage,
+  parseOpticPlanPayload,
+} from '@/lib/opticplanImport';
 import { io, linkShot, lookupAsset, shareProject, syncNow, unlinkShot, useSyncStore } from '@/lib/elvis/autoSync';
-import { sharedPayload } from '@/lib/elvis/sharedFile';
+import { mergePhotos, mergeShared, photosPayload, sharedPayload } from '@/lib/elvis/sharedFile';
+import { placement, shotOutlineStatus } from '@/components/layout/SlotPagePreview';
+import { matchesLayoutSearch } from '@/components/layout/LayoutView';
+import { planPositionRenumber, shiftPositionString } from '@/lib/renumber';
 import { packDelta, unpackDelta } from '@/lib/projectFiles';
 import {
   analyzeDocument,
@@ -478,7 +510,7 @@ async function main() {
     store().setField(c, 'mag.crop', { x: 30, y: 40, zoom: 2.5 });
     check('a crop is kept on that property’s track', canonical(store().doc.rows[c].tracks.mag.crop) === canonical({ x: 30, y: 40, zoom: 2.5 }) && store().doc.rows[c].tracks.pr?.crop == null);
     store().setField(c, 'mag.crop', { x: 500, y: -3, zoom: 99 });
-    check('…kept in range', canonical(store().doc.rows[c].tracks.mag.crop) === canonical({ x: 100, y: 0, zoom: 4 }));
+    check('…kept in range', canonical(store().doc.rows[c].tracks.mag.crop) === canonical({ x: 100, y: 0, zoom: MAX_CROP_ZOOM }));
     store().setField(c, 'mag.crop', { x: 50, y: 50, zoom: 1 });
     check('…and resetting it means no crop', store().doc.rows[c].tracks.mag.crop === null);
 
@@ -969,6 +1001,707 @@ async function main() {
 
     check('across all of it, no photo in Elvis was written to', server.state.updates.length === 0 && server.state.uploads.every((u: { id: string }) => !/^A\d+$/.test(u.id)), server.state.updates);
     await server.close();
+  }
+
+  // High-res Elvis preview candidate selection for executive review
+  {
+    const psdHit = {
+      id: 'P1',
+      name: 'IMG_4821_retouched.psd',
+      originalUrl: 'https://dam.example.com/file/P1/IMG_4821_retouched.psd',
+      previewUrl: 'https://dam.example.com/preview/P1/previews/maxWidth_600_maxHeight_600.jpg',
+      thumbnailUrl: 'https://dam.example.com/preview/P1/previews/maxWidth_200_maxHeight_200.jpg',
+      metadata: { filename: 'IMG_4821_retouched.psd' },
+    };
+    const psdCandidates = highResPreviewCandidates(psdHit);
+    check(
+      'PSD asset skips non-web originalUrl and prioritizes 3200px & 2400px dynamic Elvis previews',
+      psdCandidates.length === 4 &&
+        psdCandidates[0].url.includes('maxWidth_3200_maxHeight_3200') &&
+        psdCandidates[0].tier === 'elvis-highres' &&
+        psdCandidates[1].url.includes('maxWidth_2400_maxHeight_2400') &&
+        psdCandidates[2].url === psdHit.previewUrl &&
+        psdCandidates[3].url === psdHit.thumbnailUrl,
+      psdCandidates,
+    );
+
+    const jpgHit = {
+      id: 'J1',
+      name: 'IMG_4822.jpg',
+      originalUrl: 'https://dam.example.com/file/J1/IMG_4822.jpg',
+      previewUrl: 'https://dam.example.com/preview/J1/IMG_4822.jpg',
+      thumbnailUrl: 'https://dam.example.com/thumbnail/J1/IMG_4822.jpg',
+      metadata: { filename: 'IMG_4822.jpg' },
+    };
+    const jpgCandidates = highResPreviewCandidates(jpgHit);
+    check(
+      'JPEG asset prioritizes full originalUrl first, then synthesized dynamic high-res previews',
+      jpgCandidates[0].url === jpgHit.originalUrl &&
+        jpgCandidates[0].tier === 'elvis-original' &&
+        jpgCandidates[1].url === 'https://dam.example.com/preview/J1/previews/maxWidth_3200_maxHeight_3200.jpg' &&
+        jpgCandidates[2].url === 'https://dam.example.com/preview/J1/previews/maxWidth_2400_maxHeight_2400.jpg',
+      jpgCandidates,
+    );
+  }
+
+  // OpticPlan -> PhotoTrack layout import & status round-trip
+  {
+    const sampleHandoff = {
+      schemaVersion: 'phototrack-handoff.v1',
+      app: 'OpticPlan',
+      exportedAt: '2026-12-07T00:00:00.000Z',
+      event: {
+        name: 'Autumn Gala 2026',
+        venue: 'Grand Hall',
+        date: '2026-12-07',
+        client: 'Foundation',
+        leadPhotographer: 'Alex Rivera',
+      },
+      outlets: [
+        {
+          id: 'press',
+          name: 'Press release',
+          tag: 'PRESS',
+          color: '#1f6fd1',
+          unit: 'Slide',
+          slides: [
+            {
+              slotId: 'sl-1',
+              outletId: 'press',
+              outletTag: 'PRESS',
+              outletName: 'Press release',
+              unit: 'Slide',
+              number: '1',
+              title: 'Opening Keynote',
+              brief: 'Wide view of the stage',
+              places: [
+                {
+                  placeId: 'pl-press-1',
+                  tagKey: 'PRESS:1',
+                  displayTag: 'PRESS Slide 1',
+                  letter: '',
+                  note: 'Center aisle wide',
+                  status: 'planned',
+                  examplePhoto: {
+                    imageId: 'img1',
+                    dataUrl: 'data:image/jpeg;base64,/9j/4AAQSkZJRg==',
+                    caption: 'Test frame',
+                    source: 'slide-direct',
+                    suggestedFilename: 'PRESS_Slide-01.jpg',
+                  },
+                  mainAssignment: {
+                    photographerName: 'Samira Chen',
+                    cameraLabel: 'Cam A',
+                    cueLine: 'Cue 1 · 18:00',
+                  },
+                },
+              ],
+            },
+          ],
+        },
+        {
+          id: 'mag',
+          name: 'Magazine',
+          tag: 'MAG',
+          color: '#c2419a',
+          unit: 'Page',
+          slides: [
+            {
+              slotId: 'sl-2',
+              outletId: 'mag',
+              outletTag: 'MAG',
+              outletName: 'Magazine',
+              unit: 'Page',
+              number: '4',
+              title: 'Dinner Spread',
+              brief: '',
+              places: [
+                { placeId: 'pl-mag-4a', tagKey: 'MAG:4A', displayTag: 'MAG Page 4A', letter: 'A', note: 'Left full bleed', status: 'planned' },
+                { placeId: 'pl-mag-4b', tagKey: 'MAG:4B', displayTag: 'MAG Page 4B', letter: 'B', note: 'Right detail', status: 'planned' },
+              ],
+            },
+          ],
+        },
+        {
+          id: 'vip-book',
+          name: 'VIP Book',
+          tag: 'VIP',
+          color: '#f59e0b',
+          unit: 'Plate',
+          slides: [
+            {
+              slotId: 'sl-3',
+              outletId: 'vip-book',
+              outletTag: 'VIP',
+              outletName: 'VIP Book',
+              unit: 'Plate',
+              number: '1',
+              title: 'Arrivals Portrait',
+              places: [{ placeId: 'pl-vip-1', tagKey: 'VIP:1', displayTag: 'VIP Plate 1', letter: '', note: '', status: 'planned' }],
+            },
+          ],
+        },
+      ],
+    };
+
+    const pkg = parseOpticPlanPayload(JSON.stringify(sampleHandoff));
+    const importMock = async (dataUrl: string, fileName: string) => fakeAsset(fileName, new TextEncoder().encode(dataUrl));
+    const first = await mergeOpticPlanPackage(emptyDocument(), pkg, { importDataUrl: importMock });
+
+    check('OpticPlan import sets shoot header and creates custom outlet property', first.doc.header.event === 'Autumn Gala 2026' && first.doc.header.name === 'Alex Rivera' && first.summary.propertiesCreated === 1);
+    check('OpticPlan import creates 4 layout slots across Press release, Magazine, and VIP Book', first.summary.rowsAdded === 4 && first.summary.photosImported === 1);
+
+    const prSlots = layoutSlots(first.doc, 'pr');
+    const magSlots = layoutSlots(first.doc, 'mag');
+    check('Press release layout has Slide 1 with reference photo & photographer context', prSlots.length === 1 && prSlots[0].position === '1' && Boolean(first.doc.rows[prSlots[0].mains[0]]?.imageHash) && first.doc.rows[prSlots[0].mains[0]]?.notes.includes('Samira Chen'), prSlots);
+    check('Magazine layout has 4A and 4B slots in order', magSlots.length === 2 && magSlots[0].position === '4A' && magSlots[1].position === '4B', magSlots);
+
+    // Simulate retoucher work in PhotoTrack, then re-import an updated OpticPlan live sync envelope
+    const prRowId = prSlots[0].mains[0];
+    const workedDoc: TrackerDocument = {
+      ...first.doc,
+      rows: {
+        ...first.doc.rows,
+        [prRowId]: {
+          ...first.doc.rows[prRowId],
+          shotNum: 'IMG_4821',
+          fieldTimes: { ...first.doc.rows[prRowId].fieldTimes, shotNum: { t: Date.now(), d: 'retoucher-mac', u: 'Jo' } },
+          tracks: {
+            ...first.doc.rows[prRowId].tracks,
+            pr: {
+              ...first.doc.rows[prRowId].tracks.pr,
+              retoucher: 'Jo',
+              pipeline: { ...first.doc.rows[prRowId].tracks.pr.pipeline, retouched: true },
+            },
+          },
+        },
+      },
+    };
+
+    const liveEnvelope = {
+      schemaVersion: 'opticplan-elvis-sync.v1',
+      kind: 'master',
+      syncId: 'sync-99',
+      savedAt: '2026-12-07T01:00:00.000Z',
+      seq: 2,
+      author: 'Home Desk',
+      role: 'lead',
+      changeSummary: 'Updated title',
+      document: {},
+      phototrack: sampleHandoff,
+    };
+    const parsedLive = parseOpticPlanPayload(JSON.stringify(liveEnvelope));
+    const second = await mergeOpticPlanPackage(workedDoc, parsedLive, { importDataUrl: importMock });
+    check(
+      'Re-importing opticplan-live.json is idempotent and preserves PhotoTrack shot #, retoucher, and stages',
+      second.summary.rowsAdded === 0 &&
+        second.doc.rowIds.length === 4 &&
+        second.doc.rows[prRowId].shotNum === 'IMG_4821' &&
+        second.doc.rows[prRowId].tracks.pr.retoucher === 'Jo' &&
+        second.doc.rows[prRowId].tracks.pr.pipeline.retouched === true,
+      second.summary,
+    );
+
+    const statusExport = buildOpticPlanStatusExport(second.doc);
+    check(
+      'Status export maps PhotoTrack progress back to OpticPlan PRESS:1 and MAG:4A keys',
+      statusExport.statuses['PRESS:1'] === 'retouched' && statusExport.statuses['PR:1'] === 'retouched' && statusExport.statuses['MAG:4A'] === 'planned',
+      statusExport.statuses,
+    );
+  }
+
+  // Layout-first redesign: default view, Admin role, explicit Shot # import, status outlines, and Slot Page Templates
+  {
+    setIdentity({ name: 'Jimmy Admin', role: 'admin' });
+    check('Admin identity role persists cleanly', getIdentity()?.role === 'admin');
+
+    const store = useTrackerStore.getState();
+    store.newProject();
+    store.setView('overview');
+    const a1 = fakeAsset('DSC_9001.jpg', new Uint8Array([11, 22, 33]));
+    const a2 = fakeAsset('02C1042_stage.png', new Uint8Array([44, 55, 66]));
+    const created = store.addRowsFromAssets([a1, a2], {
+      propIds: ['mag'],
+      position: '3',
+      selectType: 'main',
+      shotNums: ['02C777', ''],
+    });
+    check(
+      'addRowsFromAssets honors explicit per-file shotNums and extracts embedded shot code from suffixed filenames',
+      created.length === 2 &&
+        useTrackerStore.getState().doc.rows[created[0]].shotNum === '02C777' &&
+        useTrackerStore.getState().doc.rows[created[1]].shotNum === '02C1042',
+      created.map((id) => useTrackerStore.getState().doc.rows[id]?.shotNum),
+    );
+
+    // Opening a row from Overview routes to Layout (Shots tab is removed)
+    store.openRow(created[0]);
+    check('openRow from overview switches to layout view', useTrackerStore.getState().view === 'layout');
+
+    // Status outline states: none -> qc-ok -> final-ok -> reject -> reqc
+    const rId = created[0];
+    check('Unchecked shot has outline none', shotOutlineStatus(useTrackerStore.getState().doc.rows[rId], 'mag').id === 'none');
+    store.setQcDecision(rId, 'mag', 'ok');
+    check(
+      'QC OK shot has cyan qc-ok outline',
+      shotOutlineStatus(useTrackerStore.getState().doc.rows[rId], 'mag').id === 'qc-ok' &&
+        shotOutlineStatus(useTrackerStore.getState().doc.rows[rId], 'mag').color === '#38bdf8',
+    );
+    store.setStage(rId, 'mag', 'approved', true);
+    check(
+      'Final OK (Approved) shot has green final-ok outline',
+      shotOutlineStatus(useTrackerStore.getState().doc.rows[rId], 'mag').id === 'final-ok' &&
+        shotOutlineStatus(useTrackerStore.getState().doc.rows[rId], 'mag').color === '#22c55e',
+    );
+    store.setQcDecision(rId, 'mag', 'reject');
+    check(
+      'QC Reject shot overrides with red reject outline',
+      shotOutlineStatus(useTrackerStore.getState().doc.rows[rId], 'mag').id === 'reject' &&
+        shotOutlineStatus(useTrackerStore.getState().doc.rows[rId], 'mag').color === '#ef4444',
+    );
+    store.setQcReadyForRecheck(rId, 'mag', true);
+    check(
+      'Ready for Re-QC shot shows amber reqc outline',
+      shotOutlineStatus(useTrackerStore.getState().doc.rows[rId], 'mag').id === 'reqc' &&
+        shotOutlineStatus(useTrackerStore.getState().doc.rows[rId], 'mag').color === '#f59e0b',
+    );
+
+    // Slot Page Preview template + replaceable photo box + PNG alpha overlay layerMode
+    const pageAsset = fakeAsset('Spread_03_overlay.png', new Uint8Array([77, 88, 99]));
+    const beforeDoc = useTrackerStore.getState().doc;
+    store.setSlotTemplate('mag', '3', {
+      image: pageAsset,
+      box: { x: 10, y: 12, w: 45, h: 76 },
+      layerMode: 'overlay',
+    });
+    const afterDoc = useTrackerStore.getState().doc;
+    const tKey = slotTemplateKey('mag', '3');
+    const tpl = afterDoc.slotTemplates[tKey];
+    check(
+      'setSlotTemplate stores page mockup asset, replaceable box, and overlay layerMode while pruneUnusedAssets keeps its image',
+      Boolean(
+        tpl &&
+          tpl.imageHash === pageAsset.hash &&
+          tpl.box?.w === 45 &&
+          tpl.layerMode === 'overlay' &&
+          pruneUnusedAssets(afterDoc).assets[pageAsset.hash],
+      ),
+      tpl,
+    );
+
+    // Delta round-trip carries slot template, layerMode, and asset
+    const delta = buildDelta(afterDoc, beforeDoc);
+    const mergedDelta = mergeDelta(beforeDoc, delta);
+    check(
+      'buildDelta + mergeDelta syncs slotTemplates (including overlay layerMode) and asset across sites',
+      mergedDelta.summary.slotTemplatesChanged === 1 &&
+        mergedDelta.doc.slotTemplates[tKey]?.imageHash === pageAsset.hash &&
+        mergedDelta.doc.slotTemplates[tKey]?.box?.h === 76 &&
+        mergedDelta.doc.slotTemplates[tKey]?.layerMode === 'overlay' &&
+        Boolean(mergedDelta.doc.assets[pageAsset.hash]),
+      mergedDelta.summary,
+    );
+
+    // Flipping layerMode back to 'background' also propagates via delta merge
+    const beforeFlip = useTrackerStore.getState().doc;
+    await tick();
+    store.setSlotTemplate('mag', '3', { layerMode: 'background' });
+    const afterFlip = useTrackerStore.getState().doc;
+    const flipMerged = mergeDelta(beforeFlip, buildDelta(afterFlip, beforeFlip));
+    check(
+      'switching layerMode between overlay and background merges cleanly across sites',
+      flipMerged.summary.slotTemplatesChanged === 1 &&
+        flipMerged.doc.slotTemplates[tKey]?.layerMode === 'background',
+      flipMerged.summary,
+    );
+
+    // Switch back to overlay and verify Elvis sharedFile sync
+    await tick();
+    store.setSlotTemplate('mag', '3', { layerMode: 'overlay' });
+    const overlayDoc = useTrackerStore.getState().doc;
+    const sp = sharedPayload(overlayDoc);
+    const pp = photosPayload(overlayDoc);
+    const remoteBase = emptyDocument();
+    const afterShared = mergeShared(remoteBase, [sp]).doc;
+    const afterPhotos = mergePhotos(afterShared, [pp]).doc;
+    check(
+      'Elvis sharedFile sync delivers slotTemplates with layerMode and keeps high-res reviewUrl on page layout mockups',
+      afterPhotos.slotTemplates[tKey]?.imageHash === pageAsset.hash &&
+        afterPhotos.slotTemplates[tKey]?.box?.x === 10 &&
+        afterPhotos.slotTemplates[tKey]?.layerMode === 'overlay' &&
+        Boolean(afterPhotos.assets[pageAsset.hash]?.reviewUrl),
+      { tpl: afterPhotos.slotTemplates[tKey], asset: afterPhotos.assets[pageAsset.hash] },
+    );
+
+    // Clearing a slot template prunes the orphaned page mockup asset cleanly
+    await tick();
+    store.setSlotTemplate('mag', '3', { clear: true });
+    const clearedDoc = useTrackerStore.getState().doc;
+    check(
+      'clearing a slot template prunes its unused background/overlay image asset',
+      clearedDoc.slotTemplates[tKey]?.imageHash === '' && !clearedDoc.assets[pageAsset.hash],
+      clearedDoc.slotTemplates[tKey],
+    );
+  }
+
+  // Custom properties ("Photo Drill"), Layout Search, and 2+ Separate Retouched Assets for the Same Shot across Properties
+  console.log('\nCustom properties, Layout search & per-property retouched assets on shared shots');
+  {
+    setIdentity({ name: 'Jimmy Admin', role: 'admin' });
+    const s = useTrackerStore.getState();
+    s.newProject();
+
+    // 1. Add a new property ("Photo Drill") and verify it behaves identically to built-in properties
+    const drillId = s.addProperty('Photo Drill');
+    const drillProp = useTrackerStore.getState().doc.properties[drillId];
+    check(
+      'addProperty creates a new custom property (Photo Drill) ready for Layout tabs',
+      Boolean(drillId && drillProp && drillProp.name === 'Photo Drill' && !drillProp.archived),
+      drillProp,
+    );
+
+    // 2. Add a shared shot running in Magazine (Spread 4) AND Press release (Slide 2)
+    const prBaseAsset = fakeAsset('02C3001_PR_cropped.jpg', new Uint8Array([1, 2, 3, 4]));
+    const magRetouchAsset = fakeAsset('02C3001_MAG_clothing_work.jpg', new Uint8Array([5, 6, 7, 8, 9]));
+    const drillOnlyAsset = fakeAsset('02C4099_drill.jpg', new Uint8Array([10, 20, 30]));
+
+    const [sharedRowId] = s.addRowsFromAssets([prBaseAsset], {
+      propIds: ['mag', 'pr'],
+      position: '4',
+      shotNums: ['02C3001'],
+    });
+    s.setField(sharedRowId, 'pr.position', '2');
+    s.setField(sharedRowId, 'mag.retoucher', 'Elena');
+    s.setField(sharedRowId, 'notes', 'Extra jacket smoothing on Magazine spread');
+
+    const [drillRowId] = s.addRowsFromAssets([drillOnlyAsset], {
+      propIds: [drillId],
+      position: '1',
+      shotNums: ['02C4099'],
+    });
+
+    // Attach a Magazine-specific retouched asset to the SAME shot row
+    const beforeCustom = useTrackerStore.getState().doc;
+    await tick();
+    s.assignImage(sharedRowId, magRetouchAsset, 'mag');
+    const afterCustom = useTrackerStore.getState().doc;
+    const sharedRow = afterCustom.rows[sharedRowId];
+
+    check(
+      'assignImage(rowId, asset, "mag") keeps ONE shared ShotRow while giving Magazine and Press release distinct previews',
+      afterCustom.rowIds.length === 2 &&
+        effectiveImageHash(sharedRow, 'mag') === magRetouchAsset.hash &&
+        effectiveImageHash(sharedRow, 'pr') === prBaseAsset.hash &&
+        hasCustomPropertyAsset(sharedRow, 'mag') === true &&
+        hasCustomPropertyAsset(sharedRow, 'pr') === false &&
+        hasDistinctPropertyAssets(sharedRow, ['mag', 'pr']) === true &&
+        Boolean(pruneUnusedAssets(afterCustom).assets[magRetouchAsset.hash]) &&
+        Boolean(pruneUnusedAssets(afterCustom).assets[prBaseAsset.hash]),
+      {
+        magHash: effectiveImageHash(sharedRow, 'mag'),
+        prHash: effectiveImageHash(sharedRow, 'pr'),
+      },
+    );
+
+    // 3. Layout search matches shot #, slide/spread #, retoucher, notes, and property-specific filename
+    check(
+      'matchesLayoutSearch finds shot by shot number, position, retoucher, notes, and property-specific asset filename',
+      matchesLayoutSearch(sharedRow, 'mag', afterCustom.assets, '02C3001') &&
+        matchesLayoutSearch(sharedRow, 'mag', afterCustom.assets, '02c3001 elena') &&
+        matchesLayoutSearch(sharedRow, 'mag', afterCustom.assets, 'clothing_work') &&
+        !matchesLayoutSearch(sharedRow, 'pr', afterCustom.assets, 'clothing_work') &&
+        matchesLayoutSearch(sharedRow, 'pr', afterCustom.assets, 'pr_cropped') &&
+        matchesLayoutSearch(sharedRow, 'pr', afterCustom.assets, '2') &&
+        !matchesLayoutSearch(sharedRow, 'mag', afterCustom.assets, '02C4099') &&
+        matchesLayoutSearch(afterCustom.rows[drillRowId], drillId, afterCustom.assets, '02C4099'),
+    );
+
+    // 4. Delta sync and Elvis sharedFile sync carry per-property custom assets across sites
+    const customDelta = buildDelta(afterCustom, beforeCustom);
+    const mergedCustom = mergeDelta(beforeCustom, customDelta);
+    check(
+      'buildDelta + mergeDelta syncs per-property custom imageHash and pixels across sites',
+      effectiveImageHash(mergedCustom.doc.rows[sharedRowId], 'mag') === magRetouchAsset.hash &&
+        effectiveImageHash(mergedCustom.doc.rows[sharedRowId], 'pr') === prBaseAsset.hash &&
+        Boolean(mergedCustom.doc.assets[magRetouchAsset.hash]) &&
+        Boolean(mergedCustom.doc.assets[prBaseAsset.hash]),
+      mergedCustom.summary,
+    );
+
+    const spCustom = sharedPayload(afterCustom);
+    const ppCustom = photosPayload(afterCustom);
+    const remoteFromShared = mergePhotos(mergeShared(emptyDocument(), [spCustom]).doc, [ppCustom]).doc;
+    check(
+      'Elvis sharedFile sync delivers both shared and property-specific unlinked retouched previews',
+      effectiveImageHash(remoteFromShared.rows[sharedRowId], 'mag') === magRetouchAsset.hash &&
+        effectiveImageHash(remoteFromShared.rows[sharedRowId], 'pr') === prBaseAsset.hash &&
+        Boolean(remoteFromShared.assets[magRetouchAsset.hash]) &&
+        Boolean(remoteFromShared.assets[prBaseAsset.hash]),
+    );
+
+    // 5. Reverting Magazine back to Shared clears track override and prunes orphaned custom asset
+    await tick();
+    s.clearTrackImage(sharedRowId, 'mag');
+    const afterClear = useTrackerStore.getState().doc;
+    check(
+      'clearTrackImage reverts property back to shared preview and prunes orphaned custom asset',
+      effectiveImageHash(afterClear.rows[sharedRowId], 'mag') === prBaseAsset.hash &&
+        hasCustomPropertyAsset(afterClear.rows[sharedRowId], 'mag') === false &&
+        hasDistinctPropertyAssets(afterClear.rows[sharedRowId], ['mag', 'pr']) === false &&
+        !afterClear.assets[magRetouchAsset.hash] &&
+        Boolean(afterClear.assets[prBaseAsset.hash]),
+    );
+
+    // 6. Per-property Elvis links: Magazine links to A_MAG while Press release keeps shared A_PR
+    const stamp1 = { t: Date.now() + 10, d: 'mac-1', u: 'Retoucher' };
+    const hitPr = {
+      id: 'A_PR',
+      name: '02C3001_PR.psd',
+      metadata: { filename: '02C3001_PR.psd', folderPath: '/Shoots/PR' },
+    };
+    const hitMag = {
+      id: 'A_MAG',
+      name: '02C3001_MAG_clothing.psd',
+      metadata: { filename: '02C3001_MAG_clothing.psd', folderPath: '/Shoots/MAG' },
+    };
+    const docWithSharedElvis = linkRow(
+      afterClear,
+      sharedRowId,
+      { assetId: 'A_PR', name: '02C3001_PR.psd', folder: '/Shoots/PR' },
+      stamp1,
+      undefined,
+      null,
+    );
+    const docWithElvis = linkRow(
+      docWithSharedElvis,
+      sharedRowId,
+      { assetId: 'A_MAG', name: '02C3001_MAG_clothing.psd', folder: '/Shoots/MAG' },
+      { ...stamp1, t: stamp1.t + 5 },
+      undefined,
+      'mag',
+    );
+    const rowWithBothElvis = docWithElvis.rows[sharedRowId];
+
+    const ids = linkedAssetIds(docWithElvis);
+    const magElvisInfo = effectiveElvisAsset(rowWithBothElvis, 'mag');
+    const prElvisInfo = effectiveElvisAsset(rowWithBothElvis, 'pr');
+    check(
+      'linkRow supports separate Elvis links per property while linkedAssetIds tracks both asset IDs',
+      ids.includes('A_PR') &&
+        ids.includes('A_MAG') &&
+        magElvisInfo.assetId === 'A_MAG' &&
+        magElvisInfo.isOverride === true &&
+        prElvisInfo.assetId === 'A_PR' &&
+        prElvisInfo.isOverride === false,
+      { ids, magElvisInfo, prElvisInfo },
+    );
+
+    const previewPr = fakeAsset('02C3001_PR_elvis.jpg', new Uint8Array([31, 32, 33]));
+    const previewMag = fakeAsset('02C3001_MAG_elvis.jpg', new Uint8Array([41, 42, 43, 44]));
+    const appliedDoc = applyPreviews(
+      docWithElvis,
+      [hitPr, hitMag],
+      [
+        { assetId: 'A_PR', version: 'v1', asset: previewPr },
+        { assetId: 'A_MAG', version: 'v2', asset: previewMag },
+      ],
+    );
+    check(
+      'applyPreviews updates shared PR preview and Magazine custom preview independently on the same shot',
+      effectiveImageHash(appliedDoc.rows[sharedRowId], 'pr') === previewPr.hash &&
+        effectiveImageHash(appliedDoc.rows[sharedRowId], 'mag') === previewMag.hash &&
+        hasDistinctPropertyAssets(appliedDoc.rows[sharedRowId], ['mag', 'pr']) === true,
+    );
+
+    const docUnlinkedMag = unlinkRow(appliedDoc, sharedRowId, { ...stamp1, t: stamp1.t + 20 }, 'mag');
+    const unlinkedMag = docUnlinkedMag.rows[sharedRowId];
+    check(
+      'unlinkRow(..., "mag") clears Magazine Elvis override while keeping Press release linked',
+      unlinkedMag.tracks.mag.elvisAssetId === '' && unlinkedMag.elvisAssetId === 'A_PR',
+    );
+  }
+
+  // Aspect-ratio lock & >100% magazine cropping for Selects and Alts inside Page Layouts
+  console.log('\nAspect-locked layout resizing (100%–600%) for Selects & Alts');
+  {
+    const cases: Array<{ label: string; frameW: number; frameH: number; natW: number; natH: number; zoom: number; x: number; y: number }> = [
+      { label: 'landscape photo in tall portrait magazine column @ 100%', frameW: 160, frameH: 320, natW: 3000, natH: 2000, zoom: 1, x: 50, y: 50 },
+      { label: 'landscape photo in tall portrait magazine column @ 250%', frameW: 160, frameH: 320, natW: 3000, natH: 2000, zoom: 2.5, x: 20, y: 75 },
+      { label: 'portrait photo in wide 2-page spread opening @ 100%', frameW: 480, frameH: 220, natW: 2000, natH: 3000, zoom: 1, x: 50, y: 30 },
+      { label: 'portrait photo in wide 2-page spread opening @ 550%', frameW: 480, frameH: 220, natW: 2000, natH: 3000, zoom: 5.5, x: 80, y: 15 },
+      { label: 'square shot zoomed to MAX_CROP_ZOOM (600%)', frameW: 240, frameH: 180, natW: 1500, natH: 1500, zoom: MAX_CROP_ZOOM, x: 10, y: 90 },
+    ];
+    for (const tc of cases) {
+      const p = placement({ x: tc.x, y: tc.y, zoom: tc.zoom }, tc.frameW, tc.frameH, tc.natW, tc.natH);
+      const natRatio = tc.natW / tc.natH;
+      const placedRatio = p.w / p.h;
+      const ratioPreserved = Math.abs(placedRatio - natRatio) < 1e-6;
+      const coversOpening = p.w >= tc.frameW - 1e-6 && p.h >= tc.frameH - 1e-6;
+      const noBlankEdge = p.left <= 1e-6 && p.top <= 1e-6 && p.left + p.w >= tc.frameW - 1e-6 && p.top + p.h >= tc.frameH - 1e-6;
+      check(
+        `placement locks exact aspect ratio & covers opening (${tc.label})`,
+        ratioPreserved && coversOpening && noBlankEdge && p.shown.zoom === tc.zoom,
+        { natRatio, placedRatio, p },
+      );
+    }
+
+    // Independent >100% crops on a Main Select and its Alt sharing the same slot Page Layout
+    const s = useTrackerStore.getState();
+    s.newProject();
+    const selAsset = fakeAsset('02C5100_main.jpg', new Uint8Array([7, 8, 9]));
+    const altAsset = fakeAsset('02C5101_alt.jpg', new Uint8Array([10, 11, 12]));
+    const pageTpl = fakeAsset('Spread_05_bg.jpg', new Uint8Array([13, 14, 15]));
+    const [selId] = s.addRowsFromAssets([selAsset], { propIds: ['mag'], position: '5', shotNums: ['02C5100'] });
+    s.setSlotTemplate('mag', '5', { image: pageTpl, box: { x: 52, y: 8, w: 42, h: 84 }, layerMode: 'background' });
+    const altId = s.duplicateRowAsAlt(selId, 'mag')!;
+    s.assignImage(altId, altAsset);
+    s.setField(selId, 'mag.crop', { x: 35, y: 40, zoom: 1.85 });
+    s.setField(altId, 'mag.crop', { x: 68, y: 25, zoom: 5.2 });
+    const d = useTrackerStore.getState().doc;
+    check(
+      'Select and Alt in the same page-layout slot hold independent aspect-locked crops up to 600%',
+      d.rows[selId].tracks.mag.position === '5' &&
+        d.rows[altId].tracks.mag.position === '5' &&
+        d.rows[altId].tracks.mag.selectType === 'alt' &&
+        d.rows[selId].tracks.mag.crop?.zoom === 1.85 &&
+        d.rows[altId].tracks.mag.crop?.zoom === 5.2 &&
+        Boolean(d.slotTemplates[slotTemplateKey('mag', '5')]?.box),
+      { selCrop: d.rows[selId].tracks.mag.crop, altCrop: d.rows[altId].tracks.mag.crop },
+    );
+  }
+
+  // Bulk Shift & Close-Gaps Slide/Spread Renumbering (+ moving Page Layout templates & single-step Undo)
+  console.log('\nBulk slide/spread shift & gap-closing renumber');
+  {
+    check(
+      'shiftPositionString handles plain numbers, zero-padding, lettered sub-slots, ranges, prefixes, non-numeric labels, and < 1 guard',
+      shiftPositionString('1', 1) === '2' &&
+        shiftPositionString('09', 1) === '10' &&
+        shiftPositionString('02', 1) === '03' &&
+        shiftPositionString('4A', 1) === '5A' &&
+        shiftPositionString('4B', 1) === '5B' &&
+        shiftPositionString('2-3', 2) === '4-5' &&
+        shiftPositionString('Slide 1', 1) === 'Slide 2' &&
+        shiftPositionString('Cover', 1) === null &&
+        shiftPositionString('1', -1) === null,
+    );
+
+    const s = useTrackerStore.getState();
+    s.newProject();
+    const a1 = fakeAsset('02C7001.jpg', new Uint8Array([101, 1]));
+    const a2 = fakeAsset('02C7002.jpg', new Uint8Array([102, 2]));
+    const a3 = fakeAsset('02C7003.jpg', new Uint8Array([103, 3]));
+    const aCover = fakeAsset('02C7004_cover.jpg', new Uint8Array([104, 4]));
+    const tpl1 = fakeAsset('PR_Slide1_tpl.jpg', new Uint8Array([201, 11]));
+    const tpl2 = fakeAsset('PR_Slide2_tpl.jpg', new Uint8Array([202, 12]));
+
+    // Build Press release slides: Slide 1 (Select + Alt + template), Slide 2 (Select + template), Slide 4A (Select), Cover (non-numeric)
+    // Also place r1 on Magazine Spread 1 to prove shifting Press release NEVER alters Magazine!
+    const [r1] = s.addRowsFromAssets([a1], { propIds: ['pr', 'mag'], position: '1', shotNums: ['02C7001'] });
+    const r1Alt = s.duplicateRowAsAlt(r1, 'pr')!;
+    const [r2] = s.addRowsFromAssets([a2], { propIds: ['pr'], position: '2', shotNums: ['02C7002'] });
+    const [r4a] = s.addRowsFromAssets([a3], { propIds: ['pr'], position: '4A', shotNums: ['02C7003'] });
+    const [rCover] = s.addRowsFromAssets([aCover], { propIds: ['pr'], position: 'Cover', shotNums: ['02C7004'] });
+
+    s.setSlotTemplate('pr', '1', { image: tpl1, box: { x: 10, y: 10, w: 80, h: 80 }, layerMode: 'background' });
+    s.setSlotTemplate('pr', '2', { image: tpl2, box: { x: 20, y: 15, w: 60, h: 70 }, layerMode: 'overlay' });
+
+    const beforeShift = useTrackerStore.getState().doc;
+    await tick();
+
+    // Shift all Press release slides >= 1 by +1 and insert a blank Select at Slide 1
+    const shiftRes = s.renumberPropertyPositions('pr', { mode: 'shift', from: 1, delta: 1, createBlankAt: '1' });
+    const afterShift = useTrackerStore.getState().doc;
+
+    check(
+      'renumberPropertyPositions(+1 from 1) shifts Selects, Alts, and lettered slots on PR while leaving Magazine and Cover untouched',
+      shiftRes.rowsChanged === 4 &&
+        shiftRes.templatesMoved === 2 &&
+        Boolean(shiftRes.createdRowId) &&
+        afterShift.rows[r1].tracks.pr.position === '2' &&
+        afterShift.rows[r1Alt].tracks.pr.position === '2' &&
+        afterShift.rows[r2].tracks.pr.position === '3' &&
+        afterShift.rows[r4a].tracks.pr.position === '5A' &&
+        afterShift.rows[rCover].tracks.pr.position === 'Cover' &&
+        afterShift.rows[r1].tracks.mag.position === '1' &&
+        afterShift.rows[shiftRes.createdRowId!].tracks.pr.position === '1',
+      {
+        shiftRes,
+        r1Pr: afterShift.rows[r1].tracks.pr.position,
+        r1Mag: afterShift.rows[r1].tracks.mag.position,
+        r2Pr: afterShift.rows[r2].tracks.pr.position,
+        r4aPr: afterShift.rows[r4a].tracks.pr.position,
+      },
+    );
+
+    check(
+      'slotTemplates shift atomically without overwriting each other (1->2, 2->3) and tombstone vacated Slide 1',
+      afterShift.slotTemplates[slotTemplateKey('pr', '1')]?.imageHash === '' &&
+        afterShift.slotTemplates[slotTemplateKey('pr', '2')]?.imageHash === tpl1.hash &&
+        afterShift.slotTemplates[slotTemplateKey('pr', '3')]?.imageHash === tpl2.hash &&
+        afterShift.slotTemplates[slotTemplateKey('pr', '3')]?.layerMode === 'overlay' &&
+        Boolean(afterShift.assets[tpl1.hash]) &&
+        Boolean(afterShift.assets[tpl2.hash]),
+      afterShift.slotTemplates,
+    );
+
+    // Delta sync propagates shifted positions & moved/tombstoned templates cleanly to remote Macs
+    const shiftDelta = buildDelta(afterShift, beforeShift);
+    const mergedShift = mergeDelta(beforeShift, shiftDelta);
+    check(
+      'delta sync propagates shifted positions and moved/tombstoned slotTemplates to other sites',
+      mergedShift.doc.rows[r1].tracks.pr.position === '2' &&
+        mergedShift.doc.rows[r2].tracks.pr.position === '3' &&
+        mergedShift.doc.rows[r4a].tracks.pr.position === '5A' &&
+        mergedShift.doc.slotTemplates[slotTemplateKey('pr', '1')]?.imageHash === '' &&
+        mergedShift.doc.slotTemplates[slotTemplateKey('pr', '2')]?.imageHash === tpl1.hash &&
+        mergedShift.doc.slotTemplates[slotTemplateKey('pr', '3')]?.imageHash === tpl2.hash,
+    );
+
+    // Single-step Undo (⌘Z) reverts ALL shifted shots, templates, and the new blank slide in one action
+    undo();
+    const afterUndo = useTrackerStore.getState().doc;
+    check(
+      'single undo() reverts the entire bulk shift, moved templates, and created blank slot',
+      afterUndo.rows[r1].tracks.pr.position === '1' &&
+        afterUndo.rows[r2].tracks.pr.position === '2' &&
+        afterUndo.rows[r4a].tracks.pr.position === '4A' &&
+        !afterUndo.rows[shiftRes.createdRowId!] &&
+        afterUndo.slotTemplates[slotTemplateKey('pr', '1')]?.imageHash === tpl1.hash &&
+        afterUndo.slotTemplates[slotTemplateKey('pr', '2')]?.imageHash === tpl2.hash,
+    );
+
+    // Validation catches below-1 shifts and collisions
+    const badPlan = planPositionRenumber(afterUndo, 'pr', { mode: 'shift', from: 1, delta: -1 });
+    const collidePlan = planPositionRenumber(afterUndo, 'pr', { mode: 'shift', from: 2, delta: -1 });
+    check(
+      'planPositionRenumber blocks shifting Slide 1 below 1 and detects slot collisions cleanly',
+      badPlan.belowMinErrors.length > 0 && collidePlan.collisions.length === 1 && collidePlan.collisions[0].targetPos === '1',
+      { badPlan: badPlan.belowMinErrors, collisions: collidePlan.collisions },
+    );
+
+    // Close Gaps mode packs 1, 2, 4A -> 1, 2, 3A (and keeps 4A + 4B grouped on 3A + 3B)
+    const [r4b] = s.addRowsFromAssets([fakeAsset('02C7005.jpg', new Uint8Array([105, 5]))], {
+      propIds: ['pr'],
+      position: '4B',
+      shotNums: ['02C7005'],
+    });
+    await tick();
+    const compactRes = s.renumberPropertyPositions('pr', { mode: 'compact', startAt: 1, step: 1 });
+    const afterCompact = useTrackerStore.getState().doc;
+    check(
+      'Close Gaps mode packs 1, 2, 4A, 4B -> 1, 2, 3A, 3B while keeping sub-letters grouped and Cover intact',
+      compactRes.rowsChanged === 2 &&
+        afterCompact.rows[r1].tracks.pr.position === '1' &&
+        afterCompact.rows[r2].tracks.pr.position === '2' &&
+        afterCompact.rows[r4a].tracks.pr.position === '3A' &&
+        afterCompact.rows[r4b].tracks.pr.position === '3B' &&
+        afterCompact.rows[rCover].tracks.pr.position === 'Cover',
+      {
+        r4a: afterCompact.rows[r4a].tracks.pr.position,
+        r4b: afterCompact.rows[r4b].tracks.pr.position,
+      },
+    );
   }
 
   console.log(failures ? `\n${failures} check(s) failed` : '\nall checks passed');

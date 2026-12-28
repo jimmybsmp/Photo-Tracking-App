@@ -559,6 +559,56 @@ function createElvisClient(transport) {
   }
 
   /**
+   * OpticPlan handoff / live-sync JSON files exported to Elvis (`phototrack-manifest.json`,
+   * `*.phototrack.json`, `opticplan-live.json`, `*-live.json`, `*-update-*.json`).
+   * If `folder` is provided, searches that folder and its subfolders; if empty or `/`,
+   * searches across Elvis for OpticPlan handoff files.
+   */
+  async function listOpticPlanFiles(config, folder) {
+    const f = String(folder || '').trim().replace(/\/+$/, '');
+    const isOpticPlanName = (raw) => {
+      const n = String(raw || '').toLowerCase();
+      if (!n.endsWith('.json')) return false;
+      if (n.endsWith('_slot.json') || n.endsWith('.elvis.json')) return false;
+      return (
+        n === 'phototrack-manifest.json' ||
+        n.endsWith('.phototrack.json') ||
+        n.endsWith('-live.json') ||
+        /-update-\d{8}-\d{6}-.+\.json$/.test(n) ||
+        n.includes('opticplan')
+      );
+    };
+
+    let q;
+    if (!f || f === '/') {
+      q = [
+        `filename:${quoteQuery('phototrack-manifest.json')}`,
+        `name:${quoteQuery('phototrack-manifest.json')}`,
+        'filename:opticplan*',
+        'name:opticplan*',
+      ].join(' OR ');
+    } else if (!f.startsWith('/')) {
+      return { ok: false, stage: 'file', error: 'Start the folder path with /, e.g. /Live Events' };
+    } else {
+      q = `folderPath:${quoteQuery(f)} OR ancestorPaths:${quoteQuery(f)}`;
+    }
+
+    const found = await search(config, { q, limit: 2000 });
+    if (!found.ok) return found;
+    const modified = (hit) => Number(new Date(hit.metadata?.assetModified ?? hit.metadata?.fileModified ?? 0)) || 0;
+    const priority = (hit) => {
+      const n = String(hit.name || '').toLowerCase();
+      if (n === 'phototrack-manifest.json' || n.endsWith('.phototrack.json')) return 2;
+      if (n.endsWith('-live.json')) return 1;
+      return 0;
+    };
+    const hits = found.hits
+      .filter((hit) => isOpticPlanName(hit.name || hit.metadata?.filename || hit.metadata?.name))
+      .sort((a, b) => modified(b) - modified(a) || priority(b) - priority(a) || String(a.name).localeCompare(String(b.name)));
+    return { ok: true, hits };
+  }
+
+  /**
    * Walk the connection one step at a time and report each, so a failure
    * says *where* it broke — address, network, login, or search — instead of
    * one undifferentiated "couldn't connect".
@@ -596,7 +646,7 @@ function createElvisClient(transport) {
     sessions.clear();
   }
 
-  return { test, search, lookup, assetsById, listFiles, fetchImage, download, findFile, findRelayFiles, removeFiles, upload, forget };
+  return { test, search, lookup, assetsById, listFiles, listOpticPlanFiles, fetchImage, download, findFile, findRelayFiles, removeFiles, upload, forget };
 }
 
 module.exports = { createElvisClient, resolveBase, parseAssetRef };

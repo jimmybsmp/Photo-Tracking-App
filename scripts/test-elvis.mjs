@@ -181,5 +181,43 @@ console.log('\nfailure reporting');
   check('closed port → network error with a hint', !refused.ok && /refused/i.test(step?.hint || ''), step);
 }
 
+console.log('\nOpticPlan handoff discovery in Elvis');
+{
+  const server = await startMockElvis({ dialect: 'token' });
+  const client = createElvisClient(nodeTransport());
+  const cfg = config(server.origin);
+  const manifestBytes = Buffer.from(JSON.stringify({ schemaVersion: 'phototrack-handoff.v1', outlets: [] }));
+  await client.upload(cfg, {
+    assetPath: '/Live Events/Gala 2026/Press Release/phototrack-manifest.json',
+    bytes: manifestBytes,
+    contentType: 'application/json',
+  });
+  await client.upload(cfg, {
+    assetPath: '/Live Events/Gala 2026/Press Release/opticplan-live.json',
+    bytes: manifestBytes,
+    contentType: 'application/json',
+  });
+  await client.upload(cfg, {
+    assetPath: '/Live Events/Gala 2026/Press Release/PRESS/PRESS_Slide-01_SLOT.json',
+    bytes: Buffer.from('{}'),
+    contentType: 'application/json',
+  });
+
+  const inTree = await client.listOpticPlanFiles(cfg, '/Live Events');
+  const names = (inTree.hits || []).map((h) => h.name);
+  check(
+    'listOpticPlanFiles finds manifest & live sync files under parent folder and skips _SLOT.json sidecars',
+    inTree.ok && names.includes('phototrack-manifest.json') && names.includes('opticplan-live.json') && !names.some((n) => n.endsWith('_SLOT.json')),
+    names,
+  );
+  const globalFind = await client.listOpticPlanFiles(cfg, '');
+  check(
+    'listOpticPlanFiles with empty folder searches across Elvis for OpticPlan files',
+    globalFind.ok && (globalFind.hits || []).some((h) => h.name === 'phototrack-manifest.json'),
+    globalFind,
+  );
+  await server.close();
+}
+
 console.log(failures ? `\n${failures} check(s) failed` : '\nall checks passed');
 process.exit(failures ? 1 : 0);

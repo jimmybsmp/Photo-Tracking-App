@@ -162,6 +162,7 @@ function CommentBody({ comment }: { comment: ShotComment }) {
       <div className="comment-head">
         <strong>{comment.author || 'Someone'}</strong>
         {comment.role === 'executive' && <span className="role-badge">Exec</span>}
+        {comment.role === 'admin' && <span className="role-badge role-badge-admin">Admin</span>}
         {comment.kind === 'concern' && !comment.replyTo && (
           <span className={`kind-badge ${comment.resolved ? 'kind-resolved' : 'kind-concern'}`}>{comment.resolved ? 'Resolved' : 'Concern'}</span>
         )}

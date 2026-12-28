@@ -90,6 +90,8 @@ export interface DesktopBridge {
   elvisAssetsById(config: ElvisConfig, ids: string[]): Promise<ElvisIdsResult>;
   /** The shared tracking files in a folder. */
   elvisListFiles(config: ElvisConfig, folder: string): Promise<ElvisFindResult>;
+  /** OpticPlan handoff / live-sync JSON files exported to Elvis. */
+  elvisListOpticPlanFiles?(config: ElvisConfig, folder: string): Promise<ElvisFindResult>;
   /** A preview/thumbnail from the configured server only. */
   elvisFetchImage(config: ElvisConfig, url: string): Promise<ElvisImageResult>;
   /** Every asset at exactly this path — the shared tracking file. */

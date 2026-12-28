@@ -24,7 +24,6 @@ import { useProperties } from '@/components/ui/hooks';
 import { useFileImport } from '@/components/grid/useFileImport';
 import { pct } from '@/lib/format';
 import { TrackerRow, type SlotOption } from './TrackerRow';
-import { useRef } from 'react';
 
 type SortKey = 'order' | 'shotNum' | 'position' | 'retoucher';
 
@@ -70,12 +69,9 @@ export function TrackerSheet() {
   const clearPinnedRows = useTrackerStore((s) => s.clearPinnedRows);
   const header = useTrackerStore(useShallow((s) => s.doc.header));
   const setHeader = useTrackerStore((s) => s.setHeader);
-  const addRow = useTrackerStore((s) => s.addRow);
   const openRow = useTrackerStore((s) => s.openRow);
-  const openCompare = useUiStore((s) => s.openCompare);
   const properties = useProperties();
-  const { promptAndImportFiles, duplicateAndPickPhoto } = useFileImport();
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const { duplicateAndPickPhoto } = useFileImport();
 
   const [activeTab, setActiveTab] = useState<string>(() => properties[0]?.id ?? TAB_ALL);
   const [groupBySlot, setGroupBySlot] = useState<boolean>(true);
@@ -323,59 +319,24 @@ export function TrackerSheet() {
 
   const totalCols = doc.sheet.showThumbnails ? 12 : 11;
 
-  const defaultNewShotPropId = focusedProp?.id ?? properties[0]?.id ?? null;
-
-  const handleAddShot = () => {
-    const id = addRow(defaultNewShotPropId ? { propIds: [defaultNewShotPropId] } : undefined);
-    openRow(id);
-  };
-
   return (
     <div className="view-col">
       <FilterBar shown={visible.length} total={rowIds.length}>
+        {focusedProp && (
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => useUiStore.getState().openRenumber({ side: focusedProp.id })}
+            title={`Shift ${posLabelSingular.toLowerCase()} numbers (+1, -1, etc.) or close gaps in ${focusedProp.name}`}
+          >
+            ↕ Shift / Renumber…
+          </button>
+        )}
         {sort.key !== 'order' && (
           <button className="btn btn-ghost" onClick={() => setSort({ key: 'order', asc: true })}>
             Original order
           </button>
         )}
-        <button className="btn" onClick={() => openCompare()}>
-          ⇄ Compare
-        </button>
-        <button
-          className="btn"
-          onClick={handleAddShot}
-          title={
-            focusedProp
-              ? `Add a new shot to ${focusedProp.name} (N)`
-              : 'Add a new shot to the primary property (N)'
-          }
-        >
-          + Add shot
-        </button>
-        <button
-          type="button"
-          className="btn btn-primary"
-          onClick={() => fileInputRef.current?.click()}
-          title="Import photos and choose property"
-        >
-          Add photos…
-        </button>
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept="image/*"
-          multiple
-          hidden
-          onChange={(e) => {
-            if (e.target.files && e.target.files.length > 0) {
-              promptAndImportFiles(
-                e.target.files,
-                defaultNewShotPropId ? { propIds: [defaultNewShotPropId] } : undefined,
-              );
-            }
-            e.target.value = '';
-          }}
-        />
       </FilterBar>
 
       {/* Property Focus Tabs + Slot Hierarchy Controls */}
@@ -465,8 +426,8 @@ export function TrackerSheet() {
       </div>
 
       {/* Interactive Stage Progress Color Legend Bar */}
-      <div className="milestone-legend-bar no-print" role="toolbar" aria-label="Filter by progress step color">
-        <span className="milestone-legend-label">Progress Step Color:</span>
+      <div className="milestone-legend-bar no-print" role="toolbar" aria-label="Filter by progress step">
+        <span className="milestone-legend-label">Status:</span>
         <button
           type="button"
           className={`milestone-filter-chip ${milestoneFilter === 'all' ? 'active' : ''}`}
@@ -511,15 +472,15 @@ export function TrackerSheet() {
             <div className="sheet-header-main">
               <div className="sheet-title-row">
                 <h1>
-                  {focusedProp ? `${focusedProp.name} — Production Sheet` : 'Photo Production Tracker'}
+                  {focusedProp ? focusedProp.name : 'Production Sheet'}
                 </h1>
                 {stats.openConcerns > 0 && (
-                  <div className="sheet-summary-concerns">{stats.openConcerns} open concern(s)</div>
+                  <div className="sheet-summary-concerns">{stats.openConcerns} concern{stats.openConcerns === 1 ? '' : 's'}</div>
                 )}
               </div>
               <div className="sheet-header-fields">
                 <label className="sheet-header-field">
-                  <span>Event / Shoot</span>
+                  <span>Shoot</span>
                   <input
                     value={header.event}
                     placeholder="Title / client"
@@ -538,7 +499,7 @@ export function TrackerSheet() {
                   <span>Date</span>
                   <input
                     value={header.date}
-                    placeholder="Date / time"
+                    placeholder="Date"
                     onChange={(e) => setHeader({ date: e.target.value })}
                   />
                 </label>
@@ -552,24 +513,24 @@ export function TrackerSheet() {
                   <div key={prop.id} className="sheet-summary-side">
                     <div className="sheet-summary-top">
                       <strong>{prop.name}</strong>
-                      <span>
-                        {s.complete}/{s.shots} complete ({pct(s.complete, s.shots)}%)
+                      <span className="sheet-summary-pct">
+                        {s.complete}/{s.shots} ({pct(s.complete, s.shots)}%)
                       </span>
                       <span className="sheet-summary-roles">
-                        {s.mains} select{s.mains === 1 ? '' : 's'} · {s.alts} alt{s.alts === 1 ? '' : 's'}
+                        {s.mains} sel · {s.alts} alt
                       </span>
-                      {s.rejected > 0 && <span className="reject-text">{s.rejected} on reject</span>}
-                    </div>
-                    <div className="sheet-summary-stages">
-                      {PIPELINE_STAGES.map((stage) => (
-                        <span key={stage} className="sheet-stage-stat">
-                          <span
-                            className="milestone-sq-inline"
-                            style={{ '--ms-color': MILESTONE_META[stage].color } as CSSProperties}
-                          />
-                          {STAGE_LABELS[stage]} <b>{s.stages[stage].done}/{s.stages[stage].eligible}</b>
-                        </span>
-                      ))}
+                      {s.rejected > 0 && <span className="reject-text">{s.rejected} reject</span>}
+                      <span className="sheet-summary-stages">
+                        {PIPELINE_STAGES.map((stage) => (
+                          <span key={stage} className="sheet-stage-stat">
+                            <span
+                              className="milestone-sq-inline"
+                              style={{ '--ms-color': MILESTONE_META[stage].color } as CSSProperties}
+                            />
+                            {STAGE_LABELS[stage]} <b>{s.stages[stage].done}/{s.stages[stage].eligible}</b>
+                          </span>
+                        ))}
+                      </span>
                     </div>
                   </div>
                 );
@@ -591,21 +552,21 @@ export function TrackerSheet() {
                 >
                   Shot #{arrow('shotNum')}
                 </th>
-                <th className="col-notes">Description &amp; Type</th>
-                <th className="col-select">Role (Select / Alt)</th>
+                <th className="col-notes">Description</th>
+                <th className="col-select">Role</th>
                 <th className="col-pos sortable" onClick={by('position')}>
                   {posLabelSingular} #{arrow('position')}
                 </th>
                 <th className="col-cross-prop">
-                  {focusedProp ? 'Also On (Cross-Property)' : 'Runs in'}
+                  {focusedProp ? 'Also On' : 'Runs in'}
                 </th>
                 <th className="col-retoucher sortable" onClick={by('retoucher')}>
                   Retoucher{arrow('retoucher')}
                 </th>
                 <th className="col-pipeline">
-                  Current Step &amp; Pipeline (1 Ret → 2 QC OK / Reject → 5 App)
+                  Status &amp; Pipeline
                 </th>
-                <th className="col-reject reject-head">Office Reject</th>
+                <th className="col-reject reject-head">Office</th>
                 <th className="col-open no-print" />
               </tr>
             </thead>
@@ -662,21 +623,6 @@ export function TrackerSheet() {
                                     title={`Duplicate ${posLabelSingular} ${slot.position || 'shot'} general data as an Alt and choose a replacement photo`}
                                   >
                                     + Add Alt
-                                  </button>
-                                )}
-                                {!isUnplaced && slot.mains.length + slot.alts.length > 1 && (
-                                  <button
-                                    type="button"
-                                    className="btn btn-sm slot-bar-btn"
-                                    onClick={() =>
-                                      openCompare({
-                                        propId: focusedProp.id,
-                                        position: slot.position,
-                                      })
-                                    }
-                                    title={`Open ${posLabelSingular} ${slot.position} in Side-by-Side Cull & Compare`}
-                                  >
-                                    ⇄ Compare {posLabelSingular} ({slot.mains.length + slot.alts.length})
                                   </button>
                                 )}
                                 {slot.alts.length > 0 && (

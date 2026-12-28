@@ -53,6 +53,7 @@ contextBridge.exposeInMainWorld('phototrack', {
   elvisLookup: (config, text) => ipcRenderer.invoke('elvis:lookup', config, text),
   elvisAssetsById: (config, ids) => ipcRenderer.invoke('elvis:assetsById', config, ids),
   elvisListFiles: (config, folder) => ipcRenderer.invoke('elvis:listFiles', config, folder),
+  elvisListOpticPlanFiles: (config, folder) => ipcRenderer.invoke('elvis:listOpticPlanFiles', config, folder),
   elvisFetchImage: (config, url) => ipcRenderer.invoke('elvis:fetchImage', config, url),
   elvisFindFile: (config, assetPath) => ipcRenderer.invoke('elvis:findFile', config, assetPath),
   elvisFindRelayFiles: (config, assetPath) => ipcRenderer.invoke('elvis:findRelayFiles', config, assetPath),

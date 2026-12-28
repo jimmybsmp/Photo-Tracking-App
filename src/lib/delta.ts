@@ -5,10 +5,12 @@ import {
   isRowFieldPath,
   mergeComment,
   mergeNotifications,
+  mergeSlotTemplates,
   mergeStaffRoster,
   normalizeNotifications,
   normalizeProperties,
   normalizeRow,
+  normalizeSlotTemplates,
   normalizeStaffRoster,
   setRowField,
   withLegacyFields,
@@ -20,6 +22,7 @@ import {
   type ReviewNotification,
   type ShotComment,
   type ShotRow,
+  type SlotTemplate,
   type TrackerDocument,
 } from '@/state/schema';
 import { mergeProperties } from '@/state/properties';
@@ -63,6 +66,8 @@ export interface DeltaFile {
   notifications?: Record<string, ReviewNotification>;
   /** Custom team Pre-QC Watchlist rules. */
   watchlistCustom?: string[];
+  /** Per-slot page/spread layout mockups & replaceable photo boxes. */
+  slotTemplates?: Record<string, SlotTemplate>;
 }
 
 export function isDeltaFile(raw: unknown): raw is DeltaFile {
@@ -94,9 +99,18 @@ export function buildDelta(doc: TrackerDocument, since: number): DeltaFile {
     rows[id] = withLegacyFields(row);
     if (row.imageHash) assetHashes.add(row.imageHash);
     for (const side in row.tracks) {
-      const refHash = row.tracks[side]?.qcRejectRefHash;
-      if (refHash) assetHashes.add(refHash);
+      const t = row.tracks[side];
+      if (t?.imageHash) assetHashes.add(t.imageHash);
+      if (t?.qcRejectRefHash) assetHashes.add(t.qcRejectRefHash);
     }
+  }
+
+  const slotTemplates: Record<string, SlotTemplate> = {};
+  for (const [key, tpl] of Object.entries(doc.slotTemplates ?? {})) {
+    if (!tpl) continue;
+    if (since > 0 && (tpl.t?.t ?? 0) <= since) continue;
+    slotTemplates[key] = tpl;
+    if (tpl.imageHash) assetHashes.add(tpl.imageHash);
   }
 
   const deletedRowIds: Record<string, FieldStamp> = {};
@@ -130,6 +144,7 @@ export function buildDelta(doc: TrackerDocument, since: number): DeltaFile {
     staffRoster: doc.staffRoster,
     notifications,
     watchlistCustom: doc.watchlistCustom,
+    slotTemplates,
   };
 }
 
@@ -180,6 +195,8 @@ export interface MergeSummary {
   propertiesChanged: number;
   /** Review notifications added or acknowledged. */
   notificationsChanged: number;
+  /** Per-slot page layout templates added or changed. */
+  slotTemplatesChanged: number;
 }
 
 export const emptySummary = (): MergeSummary => ({
@@ -191,10 +208,12 @@ export const emptySummary = (): MergeSummary => ({
   headerChanged: false,
   propertiesChanged: 0,
   notificationsChanged: 0,
+  slotTemplatesChanged: 0,
 });
 
 export const summaryChanged = (s: MergeSummary) =>
-  s.rowsAdded + s.rowsUpdated + s.rowsDeleted + s.propertiesChanged + s.notificationsChanged > 0 || s.headerChanged;
+  s.rowsAdded + s.rowsUpdated + s.rowsDeleted + s.propertiesChanged + s.notificationsChanged + s.slotTemplatesChanged > 0 ||
+  s.headerChanged;
 
 /** Merge a delta into a local document. Never mutates either input. */
 export function mergeDelta(local: TrackerDocument, delta: DeltaFile): { doc: TrackerDocument; summary: MergeSummary } {
@@ -285,6 +304,12 @@ export function mergeDelta(local: TrackerDocument, delta: DeltaFile): { doc: Tra
   }
   summary.notificationsChanged = mergedNotifs.changed;
 
+  const mergedTemplates = mergeSlotTemplates(
+    local.slotTemplates,
+    delta.slotTemplates ? normalizeSlotTemplates(delta.slotTemplates) : undefined,
+  );
+  summary.slotTemplatesChanged = mergedTemplates.changed;
+
   return {
     doc: {
       ...local,
@@ -298,6 +323,7 @@ export function mergeDelta(local: TrackerDocument, delta: DeltaFile): { doc: Tra
       staffRoster: mergedStaff.roster,
       notifications,
       watchlistCustom: mergedWatchlist.roster,
+      slotTemplates: mergedTemplates.slotTemplates,
     },
     summary,
   };

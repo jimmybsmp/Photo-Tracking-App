@@ -17,10 +17,10 @@ import type { AssetMeta } from '@/state/schema';
  * the printed sheet. Neither needs the original megapixel count.
  */
 
-const THUMB_EDGE = 360;
-const REVIEW_EDGE = 1600;
-const REVIEW_QUALITY = 0.85;
-const THUMB_QUALITY = 0.8;
+const THUMB_EDGE = 480;
+const REVIEW_EDGE = 2400;
+const REVIEW_QUALITY = 0.88;
+const THUMB_QUALITY = 0.82;
 
 function readAsDataUrl(file: File | Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -44,8 +44,25 @@ function loadImageEl(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const image = new Image();
     image.decoding = 'async';
-    image.onload = () => resolve(image);
-    image.onerror = () => reject(new Error('Could not decode the image'));
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      releaseImage(image);
+      reject(new Error('Timed out decoding image'));
+    }, 15_000);
+    image.onload = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(image);
+    };
+    image.onerror = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new Error('Could not decode the image'));
+    };
     image.src = src;
   });
 }
@@ -141,7 +158,10 @@ export async function importImageFile(
 
   const image = await loadImageBlob(file);
   try {
-    const keepAlpha = file.type === 'image/png' || file.type === 'image/webp';
+    const keepAlpha =
+      file.type === 'image/png' ||
+      file.type === 'image/webp' ||
+      /\.(png|webp)$/i.test(file.name);
     const { reviewUrl, thumbUrl } = generateSizes(image, keepAlpha);
 
     return {
@@ -155,6 +175,45 @@ export async function importImageFile(
     };
   } finally {
     releaseImage(image);
+  }
+}
+
+/**
+ * Inspect whether a PNG/WebP file actually contains transparent (alpha < 250) pixels.
+ * Samples on a tiny 96×96 canvas (<1ms) so transparent layout overlays auto-select
+ * "PNG Overlay on Top" while opaque page backgrounds default to "Photo on Top".
+ */
+export async function detectImageAlpha(file: File): Promise<boolean> {
+  const mayHaveAlpha =
+    file.type === 'image/png' ||
+    file.type === 'image/webp' ||
+    /\.(png|webp)$/i.test(file.name);
+  if (!mayHaveAlpha) return false;
+  if (typeof document === 'undefined') return false;
+  let image: HTMLImageElement | null = null;
+  const canvas = document.createElement('canvas');
+  try {
+    image = await loadImageBlob(file);
+    const maxEdge = 96;
+    const scale = Math.min(1, maxEdge / Math.max(1, image.naturalWidth, image.naturalHeight));
+    const w = Math.max(1, Math.round(image.naturalWidth * scale));
+    const h = Math.max(1, Math.round(image.naturalHeight * scale));
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return false;
+    ctx.clearRect(0, 0, w, h);
+    ctx.drawImage(image, 0, 0, w, h);
+    const data = ctx.getImageData(0, 0, w, h).data;
+    for (let i = 3; i < data.length; i += 4) {
+      if (data[i] < 250) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (image) releaseImage(image);
+    releaseCanvas(canvas);
   }
 }
 
@@ -179,7 +238,10 @@ export async function importImageBytes(
   const blob = new Blob([buffer], { type: mime });
   const image = await loadImageBlob(blob);
   try {
-    const keepAlpha = mime === 'image/png' || mime === 'image/webp';
+    const keepAlpha =
+      mime === 'image/png' ||
+      mime === 'image/webp' ||
+      /\.(png|webp)$/i.test(fileName);
     const { reviewUrl, thumbUrl } = generateSizes(image, keepAlpha);
     return {
       hash,
@@ -238,6 +300,9 @@ export function extractShotNumber(fileName: string): string {
   const cameraPattern = /([0-9]{2}[A-Z][0-9]{4}|[A-Z0-9]+_[0-9]{4}|img_?[0-9]{4}|[0-9]{4})$/i;
   const match = stem.match(cameraPattern);
   if (match) return match[0].toUpperCase();
+  // Also catch camera shot codes followed by suffixes like "_stage", "_alt", "_retouched", "_v2".
+  const embedded = stem.match(/(?:^|[^A-Z0-9])([0-9]{2}[A-Z][0-9]{4}|(?:IMG|DSC|DSCF|R5|A7|Z9)_?[0-9]{4})(?=$|[^A-Z0-9])/i);
+  if (embedded) return embedded[1].toUpperCase();
   const parts = stem.split('_');
   return parts[parts.length - 1].toUpperCase();
 }

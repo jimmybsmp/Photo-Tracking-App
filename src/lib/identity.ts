@@ -27,7 +27,13 @@ export function getIdentity(): Identity | null {
   try {
     const raw = localStorage.getItem(KEY);
     const parsed = raw ? (JSON.parse(raw) as Partial<Identity>) : null;
-    cached = parsed && parsed.name ? { name: String(parsed.name), role: parsed.role === 'executive' ? 'executive' : 'staff' } : null;
+    cached =
+      parsed && parsed.name
+        ? {
+            name: String(parsed.name),
+            role: parsed.role === 'executive' ? 'executive' : parsed.role === 'admin' ? 'admin' : 'staff',
+          }
+        : null;
   } catch {
     cached = null;
   }

@@ -1,5 +1,6 @@
 import { useMemo, useState, type CSSProperties } from 'react';
 import { useTrackerStore } from '@/state/useTrackerStore';
+import { useUiStore } from '@/state/ui';
 import { allProperties, propertyStyle } from '@/state/properties';
 import { PROPERTY_COLORS, type PropertyDef } from '@/state/schema';
 import { Modal } from '@/components/ui/Modal';
@@ -29,16 +30,20 @@ export function PropertiesDialog({ onClose }: { onClose: () => void }) {
   }, [rows]);
 
   const add = () => {
-    if (!name.trim()) return;
-    addProperty(name);
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    const newId = addProperty(trimmed);
     setName('');
+    if (newId) {
+      useUiStore.getState().setActivePropertyId(newId);
+    }
   };
 
   return (
     <Modal title="Properties" onClose={onClose} wide>
       <p className="muted small">
-        Where shots run. Each property has its own stages, retoucher, position and select, and a shot can run in any
-        combination of them — choose under <strong>Runs in</strong> on the shot.
+        Where shots run — e.g. Magazine, Press release, Photo Drill, or a second Magazine. Each property has its own
+        stages, retoucher, position, page previews, and optional separate retouched asset.
       </p>
 
       <ul className="prop-list">
@@ -50,13 +55,14 @@ export function PropertiesDialog({ onClose }: { onClose: () => void }) {
       <div className="row-gap prop-add">
         <input
           className="field"
+          autoFocus
           value={name}
-          placeholder="New property, e.g. Website, Social, Annual report"
+          placeholder="New property, e.g. Photo Drill, Impact Magazine, Website"
           onChange={(e) => setName(e.target.value)}
           onKeyDown={(e) => e.key === 'Enter' && add()}
         />
         <button type="button" className="btn btn-primary" disabled={!name.trim()} onClick={add}>
-          Add property
+          + Add property
         </button>
       </div>
 

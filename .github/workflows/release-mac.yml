@@ -1,0 +1,130 @@
+name: Build & Release PhotoTrack macOS Installers
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v0.7.2)'
+        required: false
+        default: 'v0.7.2'
+
+permissions:
+  contents: write
+
+jobs:
+  # Fast path (~60s, zero macOS runner queue): tests, builds, packages Intel 10.13+ & Apple Silicon ZIPs + Standalone HTML
+  # and publishes them immediately to GitHub Releases CDN.
+  release-zips:
+    runs-on: ubuntu-latest
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck, test, and build web + standalone bundles
+        run: |
+          npm run typecheck
+          npm run build
+          npm run build:standalone
+          npm test
+
+      - name: Build macOS ZIP installers (Intel 10.13+ & Apple Silicon)
+        run: npx electron-builder --mac zip --x64 --arm64 -c.compression=normal --publish never
+
+      - name: Stage ZIP & Standalone HTML assets
+        run: |
+          INTEL_ZIP=$(ls release/PhotoTrack-*-mac.zip | grep -v arm64 | head -n 1)
+          ARM_ZIP=$(ls release/PhotoTrack-*-arm64-mac.zip | head -n 1)
+          STANDALONE_HTML=$(ls -t release/PhotoTrack-*.html | head -n 1)
+
+          rm -rf dist-release && mkdir -p dist-release
+          cp "$INTEL_ZIP" dist-release/PhotoTrack-Intel-10.13-mac.zip
+          cp "$ARM_ZIP" dist-release/PhotoTrack-AppleSilicon-arm64-mac.zip
+          cp "$STANDALONE_HTML" dist-release/PhotoTrack-Standalone.html
+          ls -lh dist-release/
+
+      - name: Publish ZIP & Standalone assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="${{ inputs.tag || 'v0.7.2' }}"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-release/* --clobber
+          else
+            gh release create "$TAG" dist-release/* \
+              --title "PhotoTrack $TAG" \
+              --notes "Native macOS DMG & ZIP installers for Intel (macOS 10.13+) and Apple Silicon (M1–M4), plus Standalone Offline HTML."
+          fi
+
+  # Native macOS job: builds real .dmg disk images via hdiutil and attaches them to the same Release once a macOS runner is available.
+  release-dmg:
+    needs: release-zips
+    runs-on: macos-latest
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build web bundle
+        run: npm run build
+
+      - name: Build native macOS DMG installers (Intel 10.13+ & Apple Silicon)
+        run: |
+          npx electron-builder --mac dmg --x64 -c.compression=normal --publish never
+          npx electron-builder --mac dmg --arm64 -c.compression=normal --publish never
+
+      - name: Stage DMG assets
+        run: |
+          INTEL_DMG=$(ls release/PhotoTrack-*.dmg | grep -v arm64 | head -n 1)
+          ARM_DMG=$(ls release/PhotoTrack-*-arm64.dmg | head -n 1)
+
+          rm -rf dist-release && mkdir -p dist-release
+          cp "$INTEL_DMG" dist-release/PhotoTrack-Intel-10.13.dmg
+          cp "$ARM_DMG" dist-release/PhotoTrack-AppleSilicon-arm64.dmg
+          ls -lh dist-release/
+
+      - name: Upload DMG installers to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="${{ inputs.tag || 'v0.7.2' }}"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-release/* --clobber
+          else
+            gh release create "$TAG" dist-release/* \
+              --title "PhotoTrack $TAG" \
+              --notes "Native macOS DMG & ZIP installers for Intel (macOS 10.13+) and Apple Silicon (M1–M4), plus Standalone Offline HTML."
+          fi

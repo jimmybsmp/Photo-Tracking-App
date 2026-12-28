@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { useTrackerStore } from '@/state/useTrackerStore';
 import { useUiStore } from '@/state/ui';
 import { propertyStyle } from '@/state/properties';
-import { trackOf, type ReviewNotification, type ReviewNotificationKind } from '@/state/schema';
+import { effectiveImageHash, trackOf, type ReviewNotification, type ReviewNotificationKind } from '@/state/schema';
 import { timeAgo } from '@/lib/format';
 import { toast } from '@/lib/toast';
 import { useIdentity, useNow, useProperties } from '@/components/ui/hooks';
@@ -176,12 +176,17 @@ export function ExecutiveNotificationsHost() {
 
   const activePopup = popupItems[activeIndex] ?? popupItems[0] ?? null;
 
-  const handleInspect = (n: ReviewNotification, targetView?: 'shots' | 'layout' | 'sheet') => {
+  const handleInspect = (n: ReviewNotification, targetView?: 'layout' | 'sheet') => {
+    const ui = useUiStore.getState();
+    ui.setActivePropertyId(n.side);
+    ui.setFocusedShot({ rowId: n.rowId, side: n.side });
     if (targetView) {
       setFilters({ property: n.side });
       setView(targetView);
+      openRow(n.rowId);
+    } else {
+      ui.openFullScreen(n.rowId, n.side);
     }
-    openRow(n.rowId);
     setSnoozedMap((m) => ({ ...m, [n.id]: n.at }));
     setDrawerOpen(false);
   };
@@ -429,7 +434,7 @@ function NotificationCardBody({
   properties: ReturnType<typeof useProperties>;
   now: number;
   isExec: boolean;
-  onInspect: (view?: 'shots' | 'layout' | 'sheet') => void;
+  onInspect: (view?: 'layout' | 'sheet') => void;
   onOpenMarkup: () => void;
   onApprove: () => void;
   onAcknowledge: () => void;
@@ -438,7 +443,8 @@ function NotificationCardBody({
   if (!row) return null;
   const prop = properties.find((p) => p.id === notif.side) ?? properties[0];
   const track = trackOf(row, notif.side);
-  const asset = row.imageHash ? doc.assets[row.imageHash] : undefined;
+  const imgHash = effectiveImageHash(row, notif.side);
+  const asset = imgHash ? doc.assets[imgHash] : undefined;
   const thumbUrl = asset?.thumbUrl || asset?.reviewUrl;
   const meta = KIND_META[notif.kind] ?? KIND_META['shot-ready'];
   const hasMarkup = track.qcMarkupItems.length > 0 || track.qcReject;

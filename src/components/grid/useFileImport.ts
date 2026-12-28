@@ -34,26 +34,38 @@ export function useFileImport() {
       }
 
       setProgress({ done: 0, total: files.length });
-      const results: Array<AssetMeta | null> = new Array(files.length).fill(null);
+      const results: Array<{ asset: AssetMeta; shotNum?: string } | null> = new Array(files.length).fill(null);
       const existingAssets = useTrackerStore.getState().doc.assets;
       let next = 0;
       let finished = 0;
       let failed = 0;
-      const worker = async () => {
-        while (next < files.length) {
-          const i = next++;
-          try {
-            results[i] = await importImageFile(files[i], existingAssets);
-          } catch {
-            failed++;
+      try {
+        const worker = async () => {
+          while (next < files.length) {
+            const i = next++;
+            try {
+              const asset = await importImageFile(files[i], existingAssets);
+              results[i] = { asset, shotNum: options?.shotNums?.[i] };
+            } catch {
+              failed++;
+            }
+            setProgress({ done: ++finished, total: files.length });
           }
-          setProgress({ done: ++finished, total: files.length });
-        }
-      };
-      await Promise.all(Array.from({ length: Math.min(IMPORT_CONCURRENCY, files.length) }, worker));
-      const assets = results.filter((a): a is AssetMeta => a !== null);
-      const created = addRowsFromAssets(assets, options);
-      setProgress(null);
+        };
+        await Promise.all(Array.from({ length: Math.min(IMPORT_CONCURRENCY, files.length) }, worker));
+      } finally {
+        setProgress(null);
+      }
+
+      const succeeded = results.filter((r): r is { asset: AssetMeta; shotNum?: string } => r !== null);
+      const assets = succeeded.map((r) => r.asset);
+      const alignedOptions: AddRowOptions | undefined = options
+        ? {
+            ...options,
+            shotNums: options.shotNums ? succeeded.map((r) => r.shotNum ?? '') : undefined,
+          }
+        : undefined;
+      const created = addRowsFromAssets(assets, alignedOptions);
 
       const skipped = assets.length - created.length;
       const docProps = useTrackerStore.getState().doc.properties;
@@ -76,11 +88,11 @@ export function useFileImport() {
     [addRowsFromAssets],
   );
 
-  /** Open the Property Assignment Prompt modal for dropped or picked files. */
+  /** Open the streamlined Slide # & Shot # import prompt for dropped or picked files. */
   const promptAndImportFiles = useCallback(
     (
       fileList: FileList | File[],
-      context?: { propIds?: string[]; selectType?: 'main' | 'alt'; position?: string },
+      context?: { propIds?: string[]; position?: string },
     ) => {
       const files = Array.from(fileList).filter(
         (f) => f.type.startsWith('image/') || /\.(jpe?g|png|webp|gif|bmp|avif)$/i.test(f.name),
@@ -94,12 +106,17 @@ export function useFileImport() {
     [],
   );
 
-  /** Replace one shot's photo. */
+  /** Replace one shot's shared photo, or its property-specific retouch when `side` is passed. */
   const importInto = useCallback(
-    async (rowId: string, file: File | undefined) => {
+    async (rowId: string, file: File | undefined, side?: string | null) => {
       if (!file || (!file.type.startsWith('image/') && !/\.(jpe?g|png|webp|gif|bmp|avif)$/i.test(file.name))) return;
       try {
-        assignImage(rowId, await importImageFile(file, useTrackerStore.getState().doc.assets));
+        const asset = await importImageFile(file, useTrackerStore.getState().doc.assets);
+        assignImage(rowId, asset, side);
+        if (side) {
+          const propName = useTrackerStore.getState().doc.properties[side]?.name ?? side;
+          toast(`Updated preview for ${propName} only (${file.name})`, 'good', 2800);
+        }
       } catch {
         toast(`Couldn't read ${file.name}`, 'bad');
       }

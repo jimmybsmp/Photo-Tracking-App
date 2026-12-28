@@ -84,11 +84,33 @@ export function isOwnRelayFile(
   return rawName.includes(`--${tag}-`);
 }
 
-/** A row as it goes into the file: no picture reference for a shot linked to Elvis. */
+/** A row as it goes into the file: no picture reference for any shot or property track linked to Elvis. */
 function forFile(row: ShotRow): ShotRow {
-  if (!row.elvisAssetId || !row.imageHash) return row;
-  const { imageHash: _dropped, ...fieldTimes } = row.fieldTimes;
-  return { ...row, imageHash: null, fieldTimes };
+  let nextRow = row;
+  let fieldTimes: ShotRow['fieldTimes'] | null = null;
+  let tracks: ShotRow['tracks'] | null = null;
+
+  if (row.elvisAssetId && row.imageHash) {
+    fieldTimes = { ...row.fieldTimes };
+    delete fieldTimes.imageHash;
+    nextRow = { ...nextRow, imageHash: null };
+  }
+
+  for (const [side, t] of Object.entries(row.tracks)) {
+    if (t?.elvisAssetId && t.imageHash) {
+      tracks = tracks ?? { ...row.tracks };
+      tracks[side] = { ...t, imageHash: '' };
+      fieldTimes = fieldTimes ?? { ...row.fieldTimes };
+      delete fieldTimes[`${side}.imageHash`];
+    }
+  }
+
+  if (!fieldTimes && !tracks) return row;
+  return {
+    ...nextRow,
+    ...(tracks ? { tracks } : {}),
+    ...(fieldTimes ? { fieldTimes } : {}),
+  };
 }
 
 /** What this site would check in: the whole shoot, no pixels. */
@@ -99,28 +121,40 @@ export function sharedPayload(doc: TrackerDocument): DeltaFile {
   return { ...delta, rows, assets: {} };
 }
 
-/** The pictures only this project has: shots not linked to Elvis, plus any QC reject reference JPEGs. */
-function unlinkedImageHashes(doc: TrackerDocument): string[] {
+/** The pictures only this project has: unlinked shots, unlinked per-property retouches, QC reject refs, and slot page templates. */
+function unlinkedImageHashes(doc: TrackerDocument): { hashes: string[]; templateHashes: Set<string> } {
   const hashes = new Set<string>();
+  const templateHashes = new Set<string>();
   for (const id of doc.rowIds) {
     const row = doc.rows[id];
     if (!row) continue;
     if (!row.elvisAssetId && row.imageHash && doc.assets[row.imageHash]) hashes.add(row.imageHash);
     for (const side in row.tracks) {
-      const refHash = row.tracks[side]?.qcRejectRefHash;
-      if (refHash && doc.assets[refHash]) hashes.add(refHash);
+      const t = row.tracks[side];
+      if (!t) continue;
+      if (!t.elvisAssetId && t.imageHash && doc.assets[t.imageHash]) hashes.add(t.imageHash);
+      if (t.qcRejectRefHash && doc.assets[t.qcRejectRefHash]) hashes.add(t.qcRejectRefHash);
     }
   }
-  return [...hashes];
+  for (const tpl of Object.values(doc.slotTemplates ?? {})) {
+    if (tpl?.imageHash && doc.assets[tpl.imageHash]) {
+      hashes.add(tpl.imageHash);
+      templateHashes.add(tpl.imageHash);
+    }
+  }
+  return { hashes: [...hashes], templateHashes };
 }
 
 /** A thumbnail-only copy of a picture — enough to recognise the shot at another site. */
 const thumbOnly = (asset: AssetMeta): AssetMeta => ({ ...asset, reviewUrl: '' });
 
-/** The photos companion: thumbnails of every shot not in Elvis yet, and nothing else. */
+/** The photos companion: thumbnails of unlinked shots plus page-layout template mockups. */
 export function photosPayload(doc: TrackerDocument): DeltaFile {
   const assets: Record<string, AssetMeta> = {};
-  for (const hash of unlinkedImageHashes(doc)) assets[hash] = thumbOnly(doc.assets[hash]);
+  const { hashes, templateHashes } = unlinkedImageHashes(doc);
+  for (const hash of hashes) {
+    assets[hash] = templateHashes.has(hash) ? doc.assets[hash] : thumbOnly(doc.assets[hash]);
+  }
   return {
     kind: 'phototrack-delta',
     version: 1,
@@ -154,13 +188,14 @@ export function mergeShared(doc: TrackerDocument, copies: DeltaFile[]): { doc: T
     summary.headerChanged = summary.headerChanged || result.summary.headerChanged;
     summary.propertiesChanged += result.summary.propertiesChanged;
     summary.notificationsChanged += result.summary.notificationsChanged;
+    summary.slotTemplatesChanged += result.summary.slotTemplatesChanged;
   }
   return { doc: summaryChanged(summary) ? next : doc, summary };
 }
 
 /**
  * Take the thumbnails this project is missing from the photos file — only
- * for shots it has, and never over a full-size picture it already holds.
+ * for shots, per-property overrides, and page templates it has, never over a full-size picture it already holds.
  */
 export function mergePhotos(doc: TrackerDocument, copies: DeltaFile[]): { doc: TrackerDocument; added: number } {
   const wanted = new Set<string>();
@@ -169,9 +204,14 @@ export function mergePhotos(doc: TrackerDocument, copies: DeltaFile[]): { doc: T
     if (!row) continue;
     if (row.imageHash) wanted.add(row.imageHash);
     for (const side in row.tracks) {
-      const refHash = row.tracks[side]?.qcRejectRefHash;
-      if (refHash) wanted.add(refHash);
+      const t = row.tracks[side];
+      if (!t) continue;
+      if (t.imageHash) wanted.add(t.imageHash);
+      if (t.qcRejectRefHash) wanted.add(t.qcRejectRefHash);
     }
+  }
+  for (const tpl of Object.values(doc.slotTemplates ?? {})) {
+    if (tpl?.imageHash) wanted.add(tpl.imageHash);
   }
   let assets: Record<string, AssetMeta> | null = null;
   let added = 0;
@@ -198,7 +238,13 @@ export function fileNeedsUpdate(
   precomputedPayload?: DeltaFile,
 ): boolean {
   const payload = precomputedPayload ?? sharedPayload(doc);
-  if (!current) return Object.keys(payload.rows).length > 0 || payload.headerTime !== null;
+  if (!current) {
+    return (
+      Object.keys(payload.rows).length > 0 ||
+      payload.headerTime !== null ||
+      Object.keys(payload.slotTemplates ?? {}).length > 0
+    );
+  }
   const asFile = mergeDelta(emptyDocument(), current).doc;
   return summaryChanged(mergeDelta(asFile, payload).summary);
 }
@@ -219,16 +265,16 @@ export function stateNeedsUpdate(
   return summaryChanged(mergeDelta(combined, payload).summary);
 }
 
-/** Does the photos file lack a thumbnail of a shot only this site can see? */
+/** Does the photos file lack a thumbnail of a shot or page template only this site can see? */
 export function photosNeedUpdate(doc: TrackerDocument, current: DeltaFile | null): boolean {
-  const needed = unlinkedImageHashes(doc);
+  const { hashes: needed } = unlinkedImageHashes(doc);
   if (!current) return needed.length > 0;
   return needed.some((hash) => !current.assets[hash]);
 }
 
 /** Does the combined set of photos files (primary + any `_relay` files) lack a thumbnail this site has? */
 export function photosStateNeedsUpdate(doc: TrackerDocument, copies: DeltaFile[]): boolean {
-  const needed = unlinkedImageHashes(doc);
+  const { hashes: needed } = unlinkedImageHashes(doc);
   if (needed.length === 0) return false;
   return needed.some((hash) => !copies.some((c) => Boolean(c.assets[hash])));
 }
