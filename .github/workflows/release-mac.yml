@@ -97,7 +97,9 @@ jobs:
         run: npm run build
 
       - name: Build native macOS DMG installers (Intel 10.13+ & Apple Silicon)
-        run: npx electron-builder --mac dmg --x64 --arm64 -c.compression=normal --publish never
+        run: |
+          npx electron-builder --mac dmg --x64 -c.compression=normal --publish never
+          npx electron-builder --mac dmg --arm64 -c.compression=normal --publish never
 
       - name: Stage DMG assets
         run: |
