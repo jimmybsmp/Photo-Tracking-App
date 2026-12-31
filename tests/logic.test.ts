@@ -18,6 +18,7 @@ import {
   migrate,
   pruneUnusedAssets,
   slotTemplateKey,
+  touchRowField,
   trackOf,
   withLegacyFields,
   type AssetMeta,
@@ -46,7 +47,7 @@ import {
 } from '@/state/selectors';
 import { createHash } from 'node:crypto';
 import { useTrackerStore } from '@/state/useTrackerStore';
-import { startHistory, undo } from '@/state/history';
+import { redo, startHistory, undo } from '@/state/history';
 import { getIdentity, setIdentity } from '@/lib/identity';
 import { buildDelta, mergeDelta } from '@/lib/delta';
 import { normalizeElvisConfig, type ElvisConfig } from '@/lib/elvis/types';
@@ -63,7 +64,7 @@ import {
   parseOpticPlanPayload,
 } from '@/lib/opticplanImport';
 import { io, linkShot, lookupAsset, shareProject, syncNow, unlinkShot, useSyncStore } from '@/lib/elvis/autoSync';
-import { mergePhotos, mergeShared, photosPayload, sharedPayload } from '@/lib/elvis/sharedFile';
+import { fileNeedsUpdate, mergePhotos, mergeShared, photosPayload, sharedPayload } from '@/lib/elvis/sharedFile';
 import { placement, shotOutlineStatus } from '@/components/layout/SlotPagePreview';
 import { matchesLayoutSearch } from '@/components/layout/LayoutView';
 import { planPositionRenumber, shiftPositionString } from '@/lib/renumber';
@@ -1646,7 +1647,7 @@ async function main() {
     );
 
     // Delta sync propagates shifted positions & moved/tombstoned templates cleanly to remote Macs
-    const shiftDelta = buildDelta(afterShift, beforeShift);
+    const shiftDelta = buildDelta(afterShift, 0);
     const mergedShift = mergeDelta(beforeShift, shiftDelta);
     check(
       'delta sync propagates shifted positions and moved/tombstoned slotTemplates to other sites',
@@ -1701,6 +1702,150 @@ async function main() {
         r4a: afterCompact.rows[r4a].tracks.pr.position,
         r4b: afterCompact.rows[r4b].tracks.pr.position,
       },
+    );
+  }
+
+  // Stability & Sync Persistence: Clock-skew immunity, sync-safe Undo/Redo, and local photo drops over Elvis links
+  console.log('\nStability & sync persistence (clock skew, undo across Elvis, local photo drop on Elvis shot)');
+  {
+    const s = useTrackerStore.getState();
+    s.newProject();
+    const baseAsset = fakeAsset('02C8001.jpg', new Uint8Array([111, 1]));
+    const [rid] = s.addRowsFromAssets([baseAsset], { propIds: ['pr', 'mag'], position: '1', shotNums: ['02C8001'] });
+    await tick();
+
+    // 1. Peer Mac A has a system clock 3 minutes (180,000 ms) AHEAD of ours and wrote stale values to Elvis
+    const futureStamp = { t: Date.now() + 180_000, d: 'peer-mac-ahead', u: 'PeerAhead' };
+    let peerDoc = useTrackerStore.getState().doc;
+    let peerRow = peerDoc.rows[rid];
+    peerRow = touchRowField(peerRow, 'pr.position', '99', futureStamp);
+    peerRow = touchRowField(peerRow, 'notes', 'Stale peer note', futureStamp);
+    peerRow = touchRowField(peerRow, 'pr.pipeline.qc', false, futureStamp);
+    peerDoc = { ...peerDoc, rows: { ...peerDoc.rows, [rid]: peerRow } };
+    const peerElvisDelta = sharedPayload(peerDoc);
+
+    // Local Mac B receives Peer Mac A's delta on periodic Elvis sync
+    const pulledFromPeer = mergeShared(useTrackerStore.getState().doc, [peerElvisDelta]);
+    s.applyMergedDoc(pulledFromPeer.doc);
+    check(
+      'receiving future-stamped peer delta merges peer values cleanly',
+      useTrackerStore.getState().doc.rows[rid].tracks.pr.position === '99' &&
+        useTrackerStore.getState().doc.rows[rid].notes === 'Stale peer note',
+    );
+
+    // Local Mac B now fixes those fields locally (even though Date.now() is still ~3 minutes behind futureStamp!)
+    s.setField(rid, 'pr.position', '2');
+    s.setField(rid, 'notes', 'Fixed local note');
+    s.setStage(rid, 'pr', 'qc', true);
+    const fixedLocalDoc = useTrackerStore.getState().doc;
+
+    const needsUpload = fileNeedsUpdate(fixedLocalDoc, peerElvisDelta);
+    const nextPeriodicSync = mergeShared(fixedLocalDoc, [peerElvisDelta]);
+    check(
+      'local fixes strictly beat future-skewed peer stamps: uploaded to Elvis and NEVER reverted on later sync ticks',
+      needsUpload === true &&
+        nextPeriodicSync.doc.rows[rid].tracks.pr.position === '2' &&
+        nextPeriodicSync.doc.rows[rid].notes === 'Fixed local note' &&
+        nextPeriodicSync.doc.rows[rid].tracks.pr.pipeline.qc === true,
+      {
+        needsUpload,
+        posAfterSync: nextPeriodicSync.doc.rows[rid].tracks.pr.position,
+        notesAfterSync: nextPeriodicSync.doc.rows[rid].tracks.pr.pipeline.qc,
+      },
+    );
+
+    // 2. Sync-safe Undo & Redo: undoing a mistake that already synced to Elvis must NOT be reverted by Elvis!
+    await tick();
+    s.setField(rid, 'shotNum', 'MISTAKE_999');
+    const mistakeSyncedToElvis = sharedPayload(useTrackerStore.getState().doc);
+    await tick();
+    undo();
+    const afterUndoMistake = useTrackerStore.getState().doc;
+    const undoNeedsUpload = fileNeedsUpdate(afterUndoMistake, mistakeSyncedToElvis);
+    const afterSyncTickPostUndo = mergeShared(afterUndoMistake, [mistakeSyncedToElvis]);
+    check(
+      'undo() restamps reverted fields so Elvis sync propagates the undo instead of re-applying the mistake',
+      afterUndoMistake.rows[rid].shotNum === '02C8001' &&
+        undoNeedsUpload === true &&
+        afterSyncTickPostUndo.doc.rows[rid].shotNum === '02C8001',
+      {
+        shotNumAfterUndo: afterUndoMistake.rows[rid].shotNum,
+        undoNeedsUpload,
+        shotNumAfterSync: afterSyncTickPostUndo.doc.rows[rid].shotNum,
+      },
+    );
+
+    // Redo also restamps cleanly and beats the undone Elvis payload
+    const undoneSyncedToElvis = sharedPayload(afterUndoMistake);
+    redo();
+    const afterRedoDoc = useTrackerStore.getState().doc;
+    const afterSyncTickPostRedo = mergeShared(afterRedoDoc, [undoneSyncedToElvis]);
+    check(
+      'redo() restamps re-applied fields so Elvis sync preserves redo',
+      afterRedoDoc.rows[rid].shotNum === 'MISTAKE_999' &&
+        afterSyncTickPostRedo.doc.rows[rid].shotNum === 'MISTAKE_999',
+    );
+    undo(); // restore '02C8001'
+
+    // Undoing deleteRows resurrects the shot with stamps newer than the tombstone so Elvis never re-deletes it
+    await tick();
+    s.deleteRows([rid]);
+    const deleteSyncedToElvis = sharedPayload(useTrackerStore.getState().doc);
+    undo();
+    const resurrectedDoc = useTrackerStore.getState().doc;
+    const resurrectedAfterElvisSync = mergeShared(resurrectedDoc, [deleteSyncedToElvis]);
+    check(
+      'undoing deleteRows resurrects the shot with causal stamps that survive Elvis tombstone sync',
+      Boolean(resurrectedDoc.rows[rid]) && Boolean(resurrectedAfterElvisSync.doc.rows[rid]),
+    );
+
+    // Undoing addRow writes a fresh tombstone so Elvis does not resurrect the un-added shot
+    await tick();
+    const tempRowId = s.addRow({ propIds: ['pr'], position: '8', shotNum: 'TEMP_888' });
+    const addedSyncedToElvis = sharedPayload(useTrackerStore.getState().doc);
+    undo();
+    const unaddedDoc = useTrackerStore.getState().doc;
+    const unaddedAfterElvisSync = mergeShared(unaddedDoc, [addedSyncedToElvis]);
+    check(
+      'undoing addRow records a tombstone so Elvis sync does not resurrect the undone row',
+      !unaddedDoc.rows[tempRowId] && !unaddedAfterElvisSync.doc.rows[tempRowId],
+    );
+
+    // 3. Dropping a local replacement photo onto an Elvis-linked shot unlinks the stale Elvis asset
+    const linkedDoc = linkRow(
+      useTrackerStore.getState().doc,
+      rid,
+      { assetId: 'ELVIS_SHARED_PR', name: '02C8001_PR.psd', folder: '/Shoots/PR' },
+      { t: Date.now(), d: 'local', u: 'Admin' },
+    );
+    s.applyMergedDoc(linkedDoc);
+
+    // 3a. Property-specific local drop on Magazine: PR keeps ELVIS_SHARED_PR, while Magazine uses custom local photo (no Elvis fallback!)
+    const magLocalDrop = fakeAsset('02C8001_MAG_custom.jpg', new Uint8Array([222, 1, 2]));
+    s.assignImage(rid, magLocalDrop, 'mag');
+    const afterMagDrop = useTrackerStore.getState().doc;
+    check(
+      'property-specific local photo drop overrides effectiveElvisAsset on that property so Spacebar never pulls the wrong property Elvis file',
+      effectiveImageHash(afterMagDrop.rows[rid], 'mag') === magLocalDrop.hash &&
+        effectiveElvisAsset(afterMagDrop.rows[rid], 'mag').assetId === '' &&
+        effectiveElvisAsset(afterMagDrop.rows[rid], 'pr').assetId === 'ELVIS_SHARED_PR' &&
+        Boolean(photosPayload(afterMagDrop).assets[magLocalDrop.hash]),
+      {
+        magElvis: effectiveElvisAsset(afterMagDrop.rows[rid], 'mag'),
+        prElvis: effectiveElvisAsset(afterMagDrop.rows[rid], 'pr'),
+      },
+    );
+
+    // 3b. Shared local photo drop unlinks the stale shared Elvis asset so the dropped photo syncs and never reverts
+    const sharedLocalDrop = fakeAsset('02C8001_replaced.jpg', new Uint8Array([223, 3, 4]));
+    s.assignImage(rid, sharedLocalDrop, null);
+    const afterSharedDrop = useTrackerStore.getState().doc;
+    check(
+      'shared local photo drop clears stale elvisAssetId so the dropped photo syncs via .photos.ptdelta and never reverts to Elvis',
+      afterSharedDrop.rows[rid].elvisAssetId === '' &&
+        afterSharedDrop.rows[rid].imageHash === sharedLocalDrop.hash &&
+        sharedPayload(afterSharedDrop).rows[rid]?.imageHash === sharedLocalDrop.hash &&
+        Boolean(photosPayload(afterSharedDrop).assets[sharedLocalDrop.hash]),
     );
   }
 

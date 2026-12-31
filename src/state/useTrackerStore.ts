@@ -1,12 +1,15 @@
 import { create } from 'zustand';
 import { newId } from '@/lib/compat';
+import { observeDocumentStamps } from '@/lib/delta';
 import { getDeviceId } from '@/lib/deviceId';
-import { getIdentity, stampNow } from '@/lib/identity';
+import { rowsLinkedTo } from '@/lib/elvis/link';
+import { ensureNewerStamp, getIdentity, nextMonotonicTime, stampNow } from '@/lib/identity';
 import { extractShotNumber } from '@/lib/images';
 import { planPositionRenumber, type RenumberOptions } from '@/lib/renumber';
 import { resetHistory } from './history';
 import { activeSides, defaultFilters, type Filters } from './selectors';
 import { allProperties, newProperty, propertyList } from './properties';
+import { useUiStore } from './ui';
 import {
   LONGSHOT_EXEMPT_STAGES,
   emptyDocument,
@@ -249,6 +252,10 @@ const sidesOf = (row: ShotRow, target: SideTarget, properties: PropertyDef[]): S
 
 const uniqueEdit = (): LastEdit => ({ key: newId(), at: Date.now() });
 
+/** Local user edit to a row field: guarantees the new stamp beats any prior stamp on that field even under peer clock skew. */
+const touchLocalField = (row: ShotRow, path: RowFieldPath, value: unknown, baseStamp: FieldStamp): ShotRow =>
+  touchRowField(row, path, value, ensureNewerStamp(baseStamp, row.fieldTimes[path]));
+
 /** Format the current QC or Office reject notes on a track for a RejectRoundEntry. */
 function summarizeRejectNotes(row: ShotRow, side: Side, kind: 'qc' | 'office'): { notes: string; itemCount: number } {
   const t = trackOf(row, side);
@@ -291,7 +298,7 @@ function syncRejectRoundOnTrack(
           retoucher: retoucher || existing[i].retoucher,
           by: existing[i].by || by,
         };
-        return touchRowField(row, trackPath(side, 'rejectHistory'), existing, stamp);
+        return touchLocalField(row, trackPath(side, 'rejectHistory'), existing, stamp);
       }
     }
   }
@@ -305,7 +312,7 @@ function syncRejectRoundOnTrack(
     notes,
     itemCount,
   };
-  return touchRowField(row, trackPath(side, 'rejectHistory'), [...existing, entry], stamp);
+  return touchLocalField(row, trackPath(side, 'rejectHistory'), [...existing, entry], stamp);
 }
 
 export const useTrackerStore = create<TrackerStore>((set, get) => {
@@ -368,7 +375,8 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
       (n) => n.rowId === row.id && n.side === input.side && n.kind === input.kind && !n.acknowledged,
     );
     const id = existingEntry?.id ?? newId();
-    const now = Date.now();
+    const minPrev = existingEntry ? Math.max(existingEntry.at, existingEntry.acknowledgedAt) : 0;
+    const now = Math.max(nextMonotonicTime(), minPrev + 1);
     const notif: ReviewNotification = {
       id,
       rowId: row.id,
@@ -397,16 +405,17 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
   ): Record<string, ReviewNotification> => {
     const who = getIdentity()?.name?.trim() || 'Executive';
     const dev = getDeviceId();
-    const now = Date.now();
+    const baseNow = nextMonotonicTime();
     let next: Record<string, ReviewNotification> | null = null;
     for (const [id, n] of Object.entries(notifications ?? {})) {
       if (n.acknowledged || !predicate(n)) continue;
       next = next ?? { ...notifications };
+      const ackAt = Math.max(baseNow, n.at + 1, n.acknowledgedAt + 1);
       next[id] = {
         ...n,
         acknowledged: true,
         acknowledgedBy: who,
-        acknowledgedAt: now,
+        acknowledgedAt: ackAt,
         acknowledgedDevice: dev,
       };
     }
@@ -427,7 +436,15 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
     lastEdit: null,
 
     setDoc: (doc, path = null, options = {}) => {
+      observeDocumentStamps(doc);
       resetHistory();
+      const ui = useUiStore.getState();
+      ui.setFocusedShot(null);
+      ui.setCropEditTarget(null);
+      ui.closeFullScreen();
+      ui.closeQcMarkup();
+      ui.closeNotifyExec();
+      ui.closeRenumber();
       set((s) => ({
         doc,
         revision: s.revision + 1,
@@ -448,7 +465,12 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
     markSaved: (path) => set((s) => ({ currentPath: path, savedRevision: s.revision })),
     isDirty: () => get().revision !== get().savedRevision,
 
-    applyMergedDoc: (doc) =>
+    applyMergedDoc: (doc) => {
+      observeDocumentStamps(doc);
+      const ui = useUiStore.getState();
+      if (ui.focusedShot && !doc.rows[ui.focusedShot.rowId]) ui.setFocusedShot(null);
+      if (ui.cropEditTarget && !doc.rows[ui.cropEditTarget.rowId]) ui.setCropEditTarget(null);
+      if (ui.fullScreenTarget && !doc.rows[ui.fullScreenTarget.rowId]) ui.closeFullScreen();
       set((s) => ({
         doc,
         revision: s.revision + 1,
@@ -456,11 +478,16 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         selectedRowIds: s.selectedRowIds.filter((id) => doc.rows[id]),
         pinnedRowIds: s.pinnedRowIds.filter((id) => doc.rows[id]),
         activeRowId: s.activeRowId && doc.rows[s.activeRowId] ? s.activeRowId : null,
-      })),
+      }));
+    },
 
     setHeader: (patch) =>
       set((s) => ({
-        doc: { ...s.doc, header: { ...s.doc.header, ...patch }, headerTime: stampNow() },
+        doc: {
+          ...s.doc,
+          header: { ...s.doc.header, ...patch },
+          headerTime: ensureNewerStamp(stampNow(), s.doc.headerTime),
+        },
         revision: s.revision + 1,
         lastEdit: { key: `header:${Object.keys(patch).join(',')}`, at: Date.now() },
       })),
@@ -598,17 +625,17 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
             if (rows[existingId] && (options?.propIds?.length || explicitShotNum)) {
               let updated = rows[existingId];
               if (explicitShotNum) {
-                updated = touchRowField(updated, 'shotNum', explicitShotNum, stamp);
+                updated = touchLocalField(updated, 'shotNum', explicitShotNum, stamp);
               }
               if (options?.propIds?.length) {
                 for (const side of options.propIds) {
                   if (!side) continue;
-                  updated = touchRowField(updated, trackPath(side, 'on'), true, stamp);
+                  updated = touchLocalField(updated, trackPath(side, 'on'), true, stamp);
                   if (options.selectType) {
-                    updated = touchRowField(updated, trackPath(side, 'selectType'), options.selectType, stamp);
+                    updated = touchLocalField(updated, trackPath(side, 'selectType'), options.selectType, stamp);
                   }
                   if (options.position) {
-                    updated = touchRowField(updated, trackPath(side, 'position'), options.position, stamp);
+                    updated = touchLocalField(updated, trackPath(side, 'position'), options.position, stamp);
                   }
                 }
               }
@@ -663,14 +690,22 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
     deleteRows: (rowIds) => {
       if (rowIds.length === 0) return;
       const stamp = stampNow();
+      const gone = new Set(rowIds);
+      const ui = useUiStore.getState();
+      if (ui.focusedShot && gone.has(ui.focusedShot.rowId)) ui.setFocusedShot(null);
+      if (ui.cropEditTarget && gone.has(ui.cropEditTarget.rowId)) ui.setCropEditTarget(null);
+      if (ui.fullScreenTarget && gone.has(ui.fullScreenTarget.rowId)) ui.closeFullScreen();
+      if (ui.qcMarkupTarget && gone.has(ui.qcMarkupTarget.rowId)) ui.closeQcMarkup();
+      if (ui.notifyExecTarget && gone.has(ui.notifyExecTarget.rowId)) ui.closeNotifyExec();
       set((s) => {
         const rows = { ...s.doc.rows };
         const deletedRowIds = { ...s.doc.deletedRowIds };
         for (const id of rowIds) {
+          const existing = rows[id];
+          const prevStamps = existing ? Object.values(existing.fieldTimes) : [];
           delete rows[id];
-          deletedRowIds[id] = stamp;
+          deletedRowIds[id] = ensureNewerStamp(stamp, deletedRowIds[id], ...prevStamps);
         }
-        const gone = new Set(rowIds);
         const notifications: Record<string, ReviewNotification> = {};
         for (const [nid, n] of Object.entries(s.doc.notifications ?? {})) {
           if (!gone.has(n.rowId)) notifications[nid] = n;
@@ -695,11 +730,14 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
 
     reorderRow: (rowId, beforeRowId) =>
       set((s) => {
-        if (rowId === beforeRowId) return s;
+        if (rowId === beforeRowId || !s.doc.rows[rowId]) return s;
         const without = s.doc.rowIds.filter((id) => id !== rowId);
         const at = beforeRowId ? without.indexOf(beforeRowId) : -1;
         const index = at < 0 ? without.length : at;
         const rowIds = [...without.slice(0, index), rowId, ...without.slice(index)];
+        if (rowIds.length === s.doc.rowIds.length && rowIds.every((id, i) => id === s.doc.rowIds[i])) {
+          return s;
+        }
         return { doc: { ...s.doc, rowIds }, revision: s.revision + 1, lastEdit: uniqueEdit() };
       }),
 
@@ -715,6 +753,9 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         if (targetAt < 0) return s;
         const insertAt = delta < 0 ? targetAt : targetAt + 1;
         const rowIds = [...without.slice(0, insertAt), rowId, ...without.slice(insertAt)];
+        if (rowIds.length === s.doc.rowIds.length && rowIds.every((id, i) => id === s.doc.rowIds[i])) {
+          return s;
+        }
         return { doc: { ...s.doc, rowIds }, revision: s.revision + 1, lastEdit: uniqueEdit() };
       }),
 
@@ -736,17 +777,43 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         if (!row) return s;
         const assets = s.doc.assets[asset.hash] ? s.doc.assets : { ...s.doc.assets, [asset.hash]: asset };
         const path = side ? trackPath(side, 'imageHash') : 'imageHash';
-        let next = touchRowField(row, path, asset.hash, stamp);
-        // If assigning a property-specific photo to a shot that has no shared photo yet, seed the shared photo too
-        if (side && !next.imageHash) {
-          next = touchRowField(next, 'imageHash', asset.hash, stamp);
+        let next = touchLocalField(row, path, asset.hash, stamp);
+        let unlinkedAssetId = '';
+
+        // Dropping/picking a local photo replaces any prior Elvis link on that target so the new
+        // local photo syncs via .photos.ptdelta and is never overwritten back to the old Elvis preview!
+        if (side) {
+          const prevTrackElvis = trackOf(row, side).elvisAssetId;
+          if (prevTrackElvis) {
+            unlinkedAssetId = prevTrackElvis;
+            next = touchLocalField(next, trackPath(side, 'elvisAssetId'), '', stamp);
+            next = touchLocalField(next, trackPath(side, 'elvisName'), '', stamp);
+            next = touchLocalField(next, trackPath(side, 'elvisPath'), '', stamp);
+          }
+          // If assigning a property-specific photo to a shot that has no shared photo or Elvis link yet, seed the shared photo too
+          if (!next.imageHash && !next.elvisAssetId) {
+            next = touchLocalField(next, 'imageHash', asset.hash, stamp);
+          }
+        } else if (row.elvisAssetId) {
+          unlinkedAssetId = row.elvisAssetId;
+          next = touchLocalField(next, 'elvisAssetId', '', stamp);
+          next = touchLocalField(next, 'elvisName', '', stamp);
+          next = touchLocalField(next, 'elvisPath', '', stamp);
         }
+
         if (!next.shotNum.trim()) {
           const guess = extractShotNumber(asset.fileName);
-          if (guess) next = touchRowField(next, 'shotNum', guess, stamp);
+          if (guess) next = touchLocalField(next, 'shotNum', guess, stamp);
+        }
+
+        let nextDoc: TrackerDocument = { ...s.doc, assets, rows: { ...s.doc.rows, [rowId]: next } };
+        if (unlinkedAssetId && s.doc.elvisPreviews[unlinkedAssetId] && rowsLinkedTo(nextDoc, unlinkedAssetId).length === 0) {
+          const elvisPreviews = { ...s.doc.elvisPreviews };
+          delete elvisPreviews[unlinkedAssetId];
+          nextDoc = { ...nextDoc, elvisPreviews };
         }
         return {
-          doc: pruneUnusedAssets({ ...s.doc, assets, rows: { ...s.doc.rows, [rowId]: next } }),
+          doc: pruneUnusedAssets(nextDoc),
           revision: s.revision + 1,
           lastEdit: uniqueEdit(),
         };
@@ -759,17 +826,24 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         const row = s.doc.rows[rowId];
         if (!row) return s;
         let next = row;
+        const oldTrackElvis = trackOf(row, side).elvisAssetId;
         if (trackOf(row, side).imageHash) {
-          next = touchRowField(next, trackPath(side, 'imageHash'), '', stamp);
+          next = touchLocalField(next, trackPath(side, 'imageHash'), '', stamp);
         }
-        if (trackOf(row, side).elvisAssetId) {
-          next = touchRowField(next, trackPath(side, 'elvisAssetId'), '', stamp);
-          next = touchRowField(next, trackPath(side, 'elvisName'), '', stamp);
-          next = touchRowField(next, trackPath(side, 'elvisPath'), '', stamp);
+        if (oldTrackElvis) {
+          next = touchLocalField(next, trackPath(side, 'elvisAssetId'), '', stamp);
+          next = touchLocalField(next, trackPath(side, 'elvisName'), '', stamp);
+          next = touchLocalField(next, trackPath(side, 'elvisPath'), '', stamp);
         }
         if (next === row) return s;
+        let nextDoc: TrackerDocument = { ...s.doc, rows: { ...s.doc.rows, [rowId]: next } };
+        if (oldTrackElvis && s.doc.elvisPreviews[oldTrackElvis] && rowsLinkedTo(nextDoc, oldTrackElvis).length === 0) {
+          const elvisPreviews = { ...s.doc.elvisPreviews };
+          delete elvisPreviews[oldTrackElvis];
+          nextDoc = { ...nextDoc, elvisPreviews };
+        }
         return {
-          doc: pruneUnusedAssets({ ...s.doc, rows: { ...s.doc.rows, [rowId]: next } }),
+          doc: pruneUnusedAssets(nextDoc),
           revision: s.revision + 1,
           lastEdit: uniqueEdit(),
         };
@@ -783,11 +857,11 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         if (!row) return s;
         const assets =
           asset && !s.doc.assets[asset.hash] ? { ...s.doc.assets, [asset.hash]: asset } : s.doc.assets;
-        let next = touchRowField(row, trackPath(side, 'qcRejectRefHash'), asset ? asset.hash : '', stamp);
+        let next = touchLocalField(row, trackPath(side, 'qcRejectRefHash'), asset ? asset.hash : '', stamp);
         if (asset && !trackOf(next, side).qcReject) {
-          next = touchRowField(next, trackPath(side, 'qcReject'), true, stamp);
+          next = touchLocalField(next, trackPath(side, 'qcReject'), true, stamp);
           if (trackOf(next, side).pipeline.qc) {
-            next = touchRowField(next, stagePath(side, 'qc'), false, stamp);
+            next = touchLocalField(next, stagePath(side, 'qc'), false, stamp);
           }
         }
         return {
@@ -803,7 +877,7 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         rowId,
         (row) => {
           const stamp = stampNow();
-          let next = touchRowField(row, path, value, stamp);
+          let next = touchLocalField(row, path, value, stamp);
           const dot = path.indexOf('.');
           if (dot > 0) {
             const side = path.slice(0, dot);
@@ -838,7 +912,7 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
       set((s) => {
         const row = s.doc.rows[rowId];
         if (!row || isExempt(row, stage) || trackOf(row, side).pipeline[stage] === done) return s;
-        const nextRow = touchRowField(row, stagePath(side, stage), done, stampNow());
+        const nextRow = touchLocalField(row, stagePath(side, stage), done, stampNow());
         let notifications = s.doc.notifications ?? {};
         if (done && (stage === 'retouched' || stage === 'submitted')) {
           notifications = upsertNotificationInDoc(s.doc, nextRow, {
@@ -871,16 +945,16 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         const isNewRejectRound = wantReject && (!t.qcReject || t.qcReadyForRecheck);
         let next = row;
         if (!t.on) {
-          next = touchRowField(next, trackPath(side, 'on'), true, stamp);
+          next = touchLocalField(next, trackPath(side, 'on'), true, stamp);
         }
         if (t.pipeline.qc !== wantOk) {
-          next = touchRowField(next, stagePath(side, 'qc'), wantOk, stamp);
+          next = touchLocalField(next, stagePath(side, 'qc'), wantOk, stamp);
         }
         if (t.qcReject !== wantReject) {
-          next = touchRowField(next, trackPath(side, 'qcReject'), wantReject, stamp);
+          next = touchLocalField(next, trackPath(side, 'qcReject'), wantReject, stamp);
         }
         if (t.qcReadyForRecheck) {
-          next = touchRowField(next, trackPath(side, 'qcReadyForRecheck'), false, stamp);
+          next = touchLocalField(next, trackPath(side, 'qcReadyForRecheck'), false, stamp);
         }
         if (isNewRejectRound) {
           next = syncRejectRoundOnTrack(next, side, 'qc', stamp, true);
@@ -909,16 +983,16 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         const t = trackOf(next, side);
         const isNewRejectRound = !t.qcReject || t.qcReadyForRecheck;
         if (!t.on) {
-          next = touchRowField(next, trackPath(side, 'on'), true, stamp);
+          next = touchLocalField(next, trackPath(side, 'on'), true, stamp);
         }
         if (!t.qcReject) {
-          next = touchRowField(next, trackPath(side, 'qcReject'), true, stamp);
+          next = touchLocalField(next, trackPath(side, 'qcReject'), true, stamp);
         }
         if (t.pipeline.qc) {
-          next = touchRowField(next, stagePath(side, 'qc'), false, stamp);
+          next = touchLocalField(next, stagePath(side, 'qc'), false, stamp);
         }
         if (t.qcReadyForRecheck) {
-          next = touchRowField(next, trackPath(side, 'qcReadyForRecheck'), false, stamp);
+          next = touchLocalField(next, trackPath(side, 'qcReadyForRecheck'), false, stamp);
         }
         const existing = trackOf(next, side).qcMarkupItems;
         const nextNum = existing.reduce((max, item) => Math.max(max, item.number), 0) + 1;
@@ -933,7 +1007,7 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
           createdAt: stamp.t,
           createdBy: who || undefined,
         };
-        next = touchRowField(next, trackPath(side, 'qcMarkupItems'), [...existing, newItem], stamp);
+        next = touchLocalField(next, trackPath(side, 'qcMarkupItems'), [...existing, newItem], stamp);
         return syncRejectRoundOnTrack(next, side, 'qc', stamp, isNewRejectRound);
       });
       return id;
@@ -948,7 +1022,7 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         const items = t.qcMarkupItems.map((item, i) =>
           i === idx ? { ...item, strokes: [...item.strokes, stroke] } : item,
         );
-        return touchRowField(row, trackPath(side, 'qcMarkupItems'), items, stamp);
+        return touchLocalField(row, trackPath(side, 'qcMarkupItems'), items, stamp);
       }),
 
     replaceQcMarkupItemStrokes: (rowId, side, itemId, strokes, anchor) =>
@@ -960,7 +1034,7 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         const items = t.qcMarkupItems.map((item, i) =>
           i === idx ? { ...item, strokes, anchor } : item,
         );
-        return touchRowField(row, trackPath(side, 'qcMarkupItems'), items, stamp);
+        return touchLocalField(row, trackPath(side, 'qcMarkupItems'), items, stamp);
       }),
 
     updateQcMarkupItemGeometry: (rowId, side, itemId, patch, options = {}) =>
@@ -980,7 +1054,7 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
               ...(patch.scale !== undefined ? { scale: patch.scale } : {}),
             };
           });
-          return touchRowField(row, trackPath(side, 'qcMarkupItems'), items, stamp);
+          return touchLocalField(row, trackPath(side, 'qcMarkupItems'), items, stamp);
         },
         options.dragging ? { key: `drag:${rowId}:${side}:qcMarkup:${itemId}`, at: Date.now() } : uniqueEdit(),
       ),
@@ -998,7 +1072,7 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
               ? item.strokes.map((st) => ({ ...st, width: patch.width }))
               : item.strokes,
         }));
-        return touchRowField(row, trackPath(side, 'qcMarkupItems'), items, stamp);
+        return touchLocalField(row, trackPath(side, 'qcMarkupItems'), items, stamp);
       }),
 
     updateQcMarkupNote: (rowId, side, itemId, note) =>
@@ -1010,7 +1084,7 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
           if (idx < 0 || t.qcMarkupItems[idx].note === note) return row;
           const stamp = stampNow();
           const items = t.qcMarkupItems.map((item, i) => (i === idx ? { ...item, note } : item));
-          const next = touchRowField(row, trackPath(side, 'qcMarkupItems'), items, stamp);
+          const next = touchLocalField(row, trackPath(side, 'qcMarkupItems'), items, stamp);
           return syncRejectRoundOnTrack(next, side, 'qc', stamp, false);
         },
         { key: `type:${rowId}:${side}:qcMarkup:${itemId}`, at: Date.now() },
@@ -1024,7 +1098,7 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         const filtered = t.qcMarkupItems
           .filter((item) => item.id !== itemId)
           .map((item, index) => ({ ...item, number: index + 1 }));
-        return touchRowField(row, trackPath(side, 'qcMarkupItems'), filtered, stamp);
+        return touchLocalField(row, trackPath(side, 'qcMarkupItems'), filtered, stamp);
       }),
 
     toggleQcMarkupFixed: (rowId, side, itemId, fixed) =>
@@ -1047,9 +1121,9 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
               }
             : item,
         );
-        let next = touchRowField(row, trackPath(side, 'qcMarkupItems'), items, stamp);
+        let next = touchLocalField(row, trackPath(side, 'qcMarkupItems'), items, stamp);
         if (!nextFixed && t.qcReadyForRecheck) {
-          next = touchRowField(next, trackPath(side, 'qcReadyForRecheck'), false, stamp);
+          next = touchLocalField(next, trackPath(side, 'qcReadyForRecheck'), false, stamp);
         }
         return next;
       }),
@@ -1073,10 +1147,10 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
                   fixedAt: stamp.t,
                 },
           );
-          next = touchRowField(next, trackPath(side, 'qcMarkupItems'), allChecked, stamp);
+          next = touchLocalField(next, trackPath(side, 'qcMarkupItems'), allChecked, stamp);
         }
         if (trackOf(next, side).qcReadyForRecheck !== ready) {
-          next = touchRowField(next, trackPath(side, 'qcReadyForRecheck'), ready, stamp);
+          next = touchLocalField(next, trackPath(side, 'qcReadyForRecheck'), ready, stamp);
         }
         if (next === row) return s;
         let notifications = s.doc.notifications ?? {};
@@ -1103,7 +1177,7 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         text,
         author: identity?.name ?? '',
         role: identity?.role ?? 'staff',
-        at: Date.now(),
+        at: nextMonotonicTime(),
         side: input.side,
         replyTo: input.replyTo ?? null,
         resolved: false,
@@ -1120,12 +1194,13 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         if (!row) return s;
         const c = row.comments[commentId];
         if (!c || c.resolved === resolved) return s;
+        const resStamp = ensureNewerStamp(stampNow(), { t: c.resolvedAt, d: c.resolvedDevice });
         const updated: ShotComment = {
           ...c,
           resolved,
           resolvedBy: getIdentity()?.name ?? '',
-          resolvedAt: Date.now(),
-          resolvedDevice: getDeviceId(),
+          resolvedAt: resStamp.t,
+          resolvedDevice: resStamp.d,
         };
         const nextRow: ShotRow = { ...row, comments: { ...row.comments, [commentId]: updated } };
         let notifications = s.doc.notifications ?? {};
@@ -1165,11 +1240,12 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         const n = s.doc.notifications?.[id];
         if (!n || n.acknowledged === acknowledged) return s;
         const who = getIdentity()?.name?.trim() || 'Executive';
+        const ackAt = Math.max(nextMonotonicTime(), n.at + 1, n.acknowledgedAt + 1);
         const updated: ReviewNotification = {
           ...n,
           acknowledged,
           acknowledgedBy: acknowledged ? who : '',
-          acknowledgedAt: Date.now(),
+          acknowledgedAt: ackAt,
           acknowledgedDevice: getDeviceId(),
         };
         return {
@@ -1197,7 +1273,7 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         let next = row;
         for (const side of sidesOf(row, target, properties)) {
           if (isExempt(row, stage) || trackOf(next, side).pipeline[stage] === done) continue;
-          next = touchRowField(next, stagePath(side, stage), done, stamp);
+          next = touchLocalField(next, stagePath(side, stage), done, stamp);
         }
         return next;
       });
@@ -1210,7 +1286,7 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         let next = row;
         for (const side of sidesOf(row, target, properties)) {
           if (trackOf(next, side).retoucher === retoucher) continue;
-          next = touchRowField(next, `${side}.retoucher` as RowFieldPath, retoucher, stamp);
+          next = touchLocalField(next, `${side}.retoucher` as RowFieldPath, retoucher, stamp);
         }
         return next;
       });
@@ -1226,7 +1302,7 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         let next = row;
         for (const side of sidesOf(row, target, properties)) {
           if (trackOf(next, side).selectType === selectType) continue;
-          next = touchRowField(next, trackPath(side, 'selectType'), selectType, stamp);
+          next = touchLocalField(next, trackPath(side, 'selectType'), selectType, stamp);
         }
         return next;
       });
@@ -1234,12 +1310,16 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
 
     batchSetField: (rowIds, path, value) => {
       const stamp = stampNow();
-      updateRows(rowIds, (row) => touchRowField(row, path, value, stamp));
+      updateRows(rowIds, (row) => touchLocalField(row, path, value, stamp));
     },
 
     batchSetOn: (rowIds, side, on) => {
       const stamp = stampNow();
-      updateRows(rowIds, (row) => (trackOf(row, side).on === on && row.tracks[side] ? row : touchRowField(row, trackPath(side, 'on'), on, stamp)));
+      updateRows(rowIds, (row) =>
+        trackOf(row, side).on === on && row.tracks[side]
+          ? row
+          : touchLocalField(row, trackPath(side, 'on'), on, stamp),
+      );
       set((s) => {
         const merged = new Set([...s.pinnedRowIds, ...rowIds]);
         return { pinnedRowIds: [...merged] };
@@ -1260,7 +1340,7 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
       set((s) => {
         const current = s.doc.properties[id];
         if (!current) return s;
-        const next = { ...current, ...patch, t: stampNow() };
+        const next = { ...current, ...patch, t: ensureNewerStamp(stampNow(), current.t) };
         if (patch.short !== undefined) next.short = patch.short.toUpperCase().slice(0, 6);
         return {
           doc: { ...s.doc, properties: { ...s.doc.properties, [id]: next } },
@@ -1281,7 +1361,7 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         const stamp = stampNow();
         const properties = { ...s.doc.properties };
         list.forEach((p, i) => {
-          if (p.order !== i) properties[p.id] = { ...p, order: i, t: stamp };
+          if (p.order !== i) properties[p.id] = { ...p, order: i, t: ensureNewerStamp(stamp, p.t) };
         });
         return { doc: { ...s.doc, properties }, revision: s.revision + 1, lastEdit: uniqueEdit() };
       }),
@@ -1291,7 +1371,13 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         const current = s.doc.properties[id];
         if (!current || current.archived === archived) return s;
         return {
-          doc: { ...s.doc, properties: { ...s.doc.properties, [id]: { ...current, archived, t: stampNow() } } },
+          doc: {
+            ...s.doc,
+            properties: {
+              ...s.doc.properties,
+              [id]: { ...current, archived, t: ensureNewerStamp(stampNow(), current.t) },
+            },
+          },
           revision: s.revision + 1,
           lastEdit: uniqueEdit(),
         };
@@ -1303,7 +1389,7 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         if (!side || !trimmedPos) return s;
         const key = slotTemplateKey(side, trimmedPos);
         const current = s.doc.slotTemplates?.[key];
-        const stamp = stampNow();
+        const stamp = ensureNewerStamp(stampNow(), current?.t);
         const assets = patch.image && !s.doc.assets[patch.image.hash]
           ? { ...s.doc.assets, [patch.image.hash]: patch.image }
           : s.doc.assets;
@@ -1349,7 +1435,7 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         for (const u of plan.rowUpdates) {
           const row = nextRows[u.rowId];
           if (!row) continue;
-          nextRows[u.rowId] = touchRowField(row, trackPath(side, 'position'), u.newPos, stamp);
+          nextRows[u.rowId] = touchLocalField(row, trackPath(side, 'position'), u.newPos, stamp);
         }
 
         // Move slotTemplates cleanly without collisions: collect originals first, tombstone vacated slots, write incoming.
@@ -1360,12 +1446,20 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
           for (const mv of plan.templateMoves) {
             const src = original[mv.oldKey];
             if (!src) continue;
-            incoming.set(mv.newKey, { ...src, t: stamp });
+            incoming.set(mv.newKey, {
+              ...src,
+              t: ensureNewerStamp(stamp, src.t, original[mv.newKey]?.t),
+            });
           }
           nextTemplates = { ...original };
           for (const mv of plan.templateMoves) {
             if (!incoming.has(mv.oldKey)) {
-              nextTemplates[mv.oldKey] = { imageHash: '', box: null, layerMode: 'background', t: stamp };
+              nextTemplates[mv.oldKey] = {
+                imageHash: '',
+                box: null,
+                layerMode: 'background',
+                t: ensureNewerStamp(stamp, original[mv.oldKey]?.t),
+              };
             }
           }
           for (const [newKey, tpl] of incoming.entries()) {

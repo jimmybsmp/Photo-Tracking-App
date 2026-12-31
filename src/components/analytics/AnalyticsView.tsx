@@ -774,10 +774,15 @@ export function AnalyticsView() {
                             </button>
                             <button
                               className="btn btn-sm"
-                              onClick={() => openRow(item.rowId)}
-                              title="Open shot in Inspector"
+                              onClick={() => {
+                                const ui = useUiStore.getState();
+                                ui.setActivePropertyId(item.side);
+                                ui.setFocusedShot({ rowId: item.rowId, side: item.side });
+                                openRow(item.rowId);
+                              }}
+                              title="Open shot in Layout"
                             >
-                              Inspector
+                              Open Shot
                             </button>
                           </div>
                         </td>

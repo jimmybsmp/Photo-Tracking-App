@@ -58,8 +58,55 @@ export function onIdentityChange(listener: Listener): () => void {
 /** The display name to stamp edits with. */
 export const currentUserName = (): string => getIdentity()?.name ?? '';
 
+/**
+ * Maximum future peer drift (24 hours) absorbed into the local monotonic stamp
+ * floor. Prevents a corrupt year-2099 timestamp in a hand-edited JSON file
+ * from poisoning future stamps while seamlessly absorbing any real clock skew
+ * between studio/remote Macs.
+ */
+const MAX_FUTURE_DRIFT_MS = 24 * 60 * 60 * 1000;
+let lastStampTime = 0;
+
+/** Advance the local monotonic clock floor when observing peer timestamps. */
+export function observeStampTime(t: number | undefined | null): void {
+  if (typeof t !== 'number' || !Number.isFinite(t) || t <= lastStampTime) return;
+  if (t <= Date.now() + MAX_FUTURE_DRIFT_MS) {
+    lastStampTime = Math.floor(t);
+  }
+}
+
+/** Next monotonic timestamp (>= Date.now() and strictly > previous local stamps). */
+export function nextMonotonicTime(): number {
+  const wall = Date.now();
+  const next = wall > lastStampTime ? wall : lastStampTime + 1;
+  lastStampTime = next;
+  return next;
+}
+
 /** A fresh edit stamp for "now, by me, on this machine". */
-export function stampNow(at: number = Date.now()): FieldStamp {
+export function stampNow(at?: number): FieldStamp {
+  const t = at !== undefined ? at : nextMonotonicTime();
+  if (at === undefined) observeStampTime(t);
   const u = currentUserName();
-  return u ? { t: at, d: getDeviceId(), u } : { t: at, d: getDeviceId() };
+  return u ? { t, d: getDeviceId(), u } : { t, d: getDeviceId() };
+}
+
+/**
+ * Guarantee `base` strictly beats every previous stamp in `prevs` under
+ * `isNewerStamp` (even if a peer's clock was arbitrarily far ahead).
+ */
+export function ensureNewerStamp(
+  base: FieldStamp,
+  ...prevs: Array<FieldStamp | null | undefined>
+): FieldStamp {
+  let minT = base.t;
+  for (const p of prevs) {
+    if (!p || typeof p.t !== 'number' || !Number.isFinite(p.t)) continue;
+    if (p.t > minT || (p.t === minT && p.d >= base.d)) {
+      minT = p.t + 1;
+    }
+  }
+  if (minT === base.t) return base;
+  observeStampTime(minT);
+  return { ...base, t: minT };
 }

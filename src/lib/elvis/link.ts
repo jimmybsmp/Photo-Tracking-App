@@ -1,3 +1,4 @@
+import { ensureNewerStamp } from '@/lib/identity';
 import {
   getRowField,
   isNewerStamp,
@@ -182,7 +183,9 @@ export function alreadyLinked(doc: TrackerDocument, assetId: string, exceptRowId
 
 function touchAll(row: ShotRow, values: Array<[RowFieldPath, string | null]>, stamp: FieldStamp): ShotRow {
   let next = row;
-  for (const [path, value] of values) next = touchRowField(next, path, value, stamp);
+  for (const [path, value] of values) {
+    next = touchRowField(next, path, value, ensureNewerStamp(stamp, next.fieldTimes[path]));
+  }
   return next;
 }
 
@@ -217,7 +220,7 @@ export function linkRow(
   let assets = doc.assets;
   let elvisPreviews = doc.elvisPreviews;
   if (preview) {
-    next = touchRowField(next, imagePath, preview.asset.hash, stamp);
+    next = touchRowField(next, imagePath, preview.asset.hash, ensureNewerStamp(stamp, next.fieldTimes[imagePath]));
     if (!assets[preview.asset.hash]) assets = { ...assets, [preview.asset.hash]: preview.asset };
     elvisPreviews = { ...elvisPreviews, [facts.assetId]: { version: preview.version, hash: preview.asset.hash } };
   }

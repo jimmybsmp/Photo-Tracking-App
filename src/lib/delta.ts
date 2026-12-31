@@ -1,4 +1,5 @@
 import { getDeviceId } from './deviceId';
+import { observeStampTime } from './identity';
 import {
   getRowField,
   isNewerStamp,
@@ -26,6 +27,45 @@ import {
   type TrackerDocument,
 } from '@/state/schema';
 import { mergeProperties } from '@/state/properties';
+
+/** Calibrate the local monotonic clock against all timestamps present in a document or delta. */
+export function observeDocumentStamps(
+  source: Pick<
+    Partial<TrackerDocument & DeltaFile>,
+    'headerTime' | 'rows' | 'deletedRowIds' | 'properties' | 'notifications' | 'slotTemplates'
+  >,
+): void {
+  observeStampTime(source.headerTime?.t);
+  if (source.rows) {
+    for (const row of Object.values(source.rows)) {
+      if (!row) continue;
+      if (row.fieldTimes) {
+        for (const st of Object.values(row.fieldTimes)) observeStampTime(st?.t);
+      }
+      if (row.comments) {
+        for (const c of Object.values(row.comments)) {
+          observeStampTime(c?.at);
+          observeStampTime(c?.resolvedAt);
+        }
+      }
+    }
+  }
+  if (source.deletedRowIds) {
+    for (const st of Object.values(source.deletedRowIds)) observeStampTime(st?.t);
+  }
+  if (source.properties) {
+    for (const p of Object.values(source.properties)) observeStampTime(p?.t?.t);
+  }
+  if (source.notifications) {
+    for (const n of Object.values(source.notifications)) {
+      observeStampTime(n?.at);
+      observeStampTime(n?.acknowledgedAt);
+    }
+  }
+  if (source.slotTemplates) {
+    for (const tpl of Object.values(source.slotTemplates)) observeStampTime(tpl?.t?.t);
+  }
+}
 
 /**
  * Delta export/import — and the merge rule every sync path shares.
@@ -217,6 +257,7 @@ export const summaryChanged = (s: MergeSummary) =>
 
 /** Merge a delta into a local document. Never mutates either input. */
 export function mergeDelta(local: TrackerDocument, delta: DeltaFile): { doc: TrackerDocument; summary: MergeSummary } {
+  observeDocumentStamps(delta);
   const rows: Record<string, ShotRow> = { ...local.rows };
   let rowIds = [...local.rowIds];
   const assets: Record<string, AssetMeta> = { ...local.assets };

@@ -130,13 +130,22 @@ export function ImportPhotosModal() {
       if (targetSide) {
         setActivePropertyId(targetSide);
       }
-      if (createdIds && createdIds.length > 0 && targetSide) {
-        setFocusedShot({ rowId: createdIds[0], side: targetSide });
-        if (createdIds.length === 1 && trimmedPos) {
+      let focusRowId: string | null = createdIds?.[0] ?? null;
+      if (!focusRowId && pending.files.length === 1 && targetSide) {
+        const latestDoc = useTrackerStore.getState().doc;
+        const pinned = useTrackerStore.getState().pinnedRowIds;
+        const lastPinned = pinned[pinned.length - 1];
+        if (lastPinned && latestDoc.rows[lastPinned]?.tracks[targetSide]?.on) {
+          focusRowId = lastPinned;
+        }
+      }
+      if (focusRowId && targetSide) {
+        setFocusedShot({ rowId: focusRowId, side: targetSide });
+        if (pending.files.length === 1 && trimmedPos) {
           const latestDoc = useTrackerStore.getState().doc;
           const tpl = latestDoc.slotTemplates?.[slotTemplateKey(targetSide, trimmedPos)];
           if (tpl?.imageHash && latestDoc.assets[tpl.imageHash] && tpl.box) {
-            useUiStore.getState().setCropEditTarget({ rowId: createdIds[0], side: targetSide });
+            useUiStore.getState().setCropEditTarget({ rowId: focusRowId, side: targetSide });
           }
         }
       }

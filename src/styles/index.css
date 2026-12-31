@@ -2073,22 +2073,25 @@ textarea.field {
 
 .toasts {
   position: fixed;
-  bottom: 18px;
-  right: 18px;
+  bottom: 16px;
+  right: 16px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   z-index: 60;
-  max-width: 380px;
+  max-width: 350px;
+  pointer-events: none;
 }
 .toast {
-  background: var(--chrome-750);
+  background: rgba(24, 29, 36, 0.94);
+  backdrop-filter: blur(8px);
   border: 1px solid var(--chrome-600);
   border-left: 4px solid var(--accent);
   border-radius: 8px;
-  padding: 10px 14px;
+  padding: 9px 13px;
   font-size: 12.5px;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);
+  pointer-events: none;
 }
 .toast-good {
   border-left-color: var(--ok);
@@ -2475,6 +2478,7 @@ textarea.field {
   padding-top: 6px;
 }
 .layout-card {
+  position: relative;
   margin: 0;
   display: flex;
   flex-direction: column;
@@ -2508,15 +2512,24 @@ textarea.field {
   border-color: #fde68a !important;
   font-weight: 800;
 }
-.layout-card-drop-before {
-  box-shadow: -3px 0 0 0 var(--accent);
+.layout-card-drop-before::before,
+.layout-card-drop-after::after {
+  content: '';
+  position: absolute;
+  top: -2px;
+  bottom: 2px;
+  width: 4px;
+  border-radius: 999px;
+  background: #38bdf8;
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.85);
+  z-index: 9;
+  pointer-events: none;
 }
-.layout-card-drop-after {
-  box-shadow: 3px 0 0 0 var(--accent);
+.layout-card-drop-before::before {
+  left: -8px;
 }
-.layout-card-drop-swap .lc-frame {
-  outline: 2px dashed var(--accent);
-  outline-offset: 3px;
+.layout-card-drop-after::after {
+  right: -8px;
 }
 .lc-frame img {
   width: 100%;
@@ -7972,8 +7985,12 @@ textarea.field {
 }
 
 .layout-card-focused .lc-frame {
-  outline: 2px solid rgba(255, 255, 255, 0.45);
+  outline: 2.5px solid var(--accent);
   outline-offset: 2px;
+}
+
+.layout-card-focused .lc-caption-compact {
+  background: rgba(56, 189, 248, 0.08);
 }
 
 .layout-card-expanded {
@@ -9216,7 +9233,12 @@ textarea.field {
   position: absolute;
   border: 1.5px dashed rgba(56, 189, 248, 0.85);
   box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.45);
-  pointer-events: none;
+  cursor: grab;
+  pointer-events: auto;
+  touch-action: none;
+}
+.comp-page-ghost-bounds:active {
+  cursor: grabbing;
 }
 
 .comp-page-box-cutout {

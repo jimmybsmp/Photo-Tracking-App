@@ -375,8 +375,10 @@ export function CompositePageFrame({
     if (!drag.current) return;
     e.stopPropagation();
     drag.current = null;
-    if (live.current) {
-      onCommitCrop?.(live.current, false);
+    const finalCrop = live.current;
+    setActiveCrop(null);
+    if (finalCrop) {
+      onCommitCrop?.(finalCrop, false);
     }
   };
 
@@ -533,6 +535,10 @@ export function CompositePageFrame({
               width: `${editGeom.ghostW}px`,
               height: `${editGeom.ghostH}px`,
             }}
+            onPointerDown={onBoxPanDown}
+            onPointerMove={onPointerMove}
+            onPointerUp={onPointerUp}
+            onPointerCancel={onPointerUp}
           />
           <div
             className="comp-page-box-cutout"

@@ -1,4 +1,4 @@
-import { memo, type CSSProperties } from 'react';
+import { memo, useRef, useState, type CSSProperties } from 'react';
 import { useTrackerStore } from '@/state/useTrackerStore';
 import { useUiStore } from '@/state/ui';
 import {
@@ -97,6 +97,8 @@ function TrackerRowImpl({
   const openRow = useTrackerStore((s) => s.openRow);
   const properties = useProperties();
   const { importInto } = useFileImport();
+  const [posDrafts, setPosDrafts] = useState<Record<string, string>>({});
+  const skipNextPosBlurRef = useRef<string | null>(null);
 
   if (!row) return null;
   const stages = applicableStages(row);
@@ -333,14 +335,56 @@ function TrackerRowImpl({
       <td className="pos-cell">
         {perSide((prop) => {
           const curPos = trackOf(row, prop.id).position;
+          const draft = posDrafts[prop.id];
+          const shownPos = draft !== undefined ? draft : curPos;
+          const commitPos = (raw: string) => {
+            const trimmed = raw.trim();
+            setPosDrafts((prev) => {
+              if (!(prop.id in prev)) return prev;
+              const next = { ...prev };
+              delete next[prop.id];
+              return next;
+            });
+            if (trimmed !== curPos) {
+              setField(rowId, trackPath(prop.id, 'position'), trimmed);
+            }
+          };
           return (
             <div className="pos-cell-wrap">
               {!focusedProp && live.length > 1 && <span className="track-label">{prop.short}</span>}
               <input
                 className="cell cell-pos"
-                value={curPos}
+                value={shownPos}
                 placeholder="—"
-                onChange={(e) => text(trackPath(prop.id, 'position'), e.target.value)}
+                onFocus={() => {
+                  if (skipNextPosBlurRef.current === prop.id) {
+                    skipNextPosBlurRef.current = null;
+                  }
+                }}
+                onChange={(e) => setPosDrafts((prev) => ({ ...prev, [prop.id]: e.target.value }))}
+                onBlur={() => {
+                  if (skipNextPosBlurRef.current === prop.id) {
+                    skipNextPosBlurRef.current = null;
+                    return;
+                  }
+                  if (draft !== undefined) commitPos(draft);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    commitPos(shownPos);
+                    skipNextPosBlurRef.current = prop.id;
+                    (e.target as HTMLElement).blur();
+                  } else if (e.key === 'Escape') {
+                    e.stopPropagation();
+                    setPosDrafts((prev) => {
+                      const next = { ...prev };
+                      delete next[prop.id];
+                      return next;
+                    });
+                    skipNextPosBlurRef.current = prop.id;
+                    (e.target as HTMLElement).blur();
+                  }
+                }}
               />
               {focusedProp && slotOptions.length > 0 && (
                 <select

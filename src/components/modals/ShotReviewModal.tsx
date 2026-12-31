@@ -202,11 +202,36 @@ export function ShotReviewModal() {
     }
   }, [target?.rowId, target?.initialMode]);
 
-  // Buffered position input so editing Slide/Spread # doesn't jump slots on every keystroke
-  const [posDraft, setPosDraft] = useState('');
-  useEffect(() => {
-    setPosDraft(track?.position ?? '');
-  }, [target?.rowId, side, track?.position]);
+  // Key-scoped buffered position input so editing Slide/Spread # never jumps mid-keystroke or bleeds across shots/properties
+  const posKey = row && prop ? `${row.id}::${prop.id}` : '';
+  const [posEdit, setPosEdit] = useState<{ key: string; rowId: string; side: Side; value: string; dirty: boolean }>({
+    key: '',
+    rowId: '',
+    side: 'mag',
+    value: '',
+    dirty: false,
+  });
+  const posEditRef = useRef(posEdit);
+  posEditRef.current = posEdit;
+
+  const updatePosEdit = useCallback(
+    (next: { key: string; rowId: string; side: Side; value: string; dirty: boolean }) => {
+      posEditRef.current = next;
+      setPosEdit(next);
+    },
+    [],
+  );
+
+  const flushPendingPosition = useCallback(() => {
+    const cur = posEditRef.current;
+    if (!cur.dirty || !cur.rowId || !cur.side) return;
+    const latestRow = useTrackerStore.getState().doc.rows[cur.rowId];
+    const trimmed = cur.value.trim();
+    updatePosEdit({ ...cur, value: trimmed, dirty: false });
+    if (latestRow && trimmed !== trackOf(latestRow, cur.side).position) {
+      setField(cur.rowId, trackPath(cur.side, 'position'), trimmed);
+    }
+  }, [setField, updatePosEdit]);
 
   const revokeCurrentBlob = useCallback(() => {
     if (blobUrlRef.current) {
@@ -290,13 +315,19 @@ export function ShotReviewModal() {
     }
   }, [hasPageTemplate, isSharedShot, stageMode]);
 
+  const handleClose = useCallback(() => {
+    flushPendingPosition();
+    closeFullScreen();
+  }, [closeFullScreen, flushPendingPosition]);
+
   const stepTo = useCallback(
     (nextRowId: string | null) => {
       if (!nextRowId || !prop) return;
+      flushPendingPosition();
       setFocusedShot({ rowId: nextRowId, side: prop.id });
       openFullScreen(nextRowId, prop.id);
     },
-    [openFullScreen, prop, setFocusedShot],
+    [flushPendingPosition, openFullScreen, prop, setFocusedShot],
   );
 
   // Keyboard shortcuts inside Full-Screen Studio: Esc / Space to close, ← / → to step, 1–5 to toggle stages
@@ -322,7 +353,7 @@ export function ShotReviewModal() {
         if (cropEditing) {
           setCropEditing(false);
         } else {
-          closeFullScreen();
+          handleClose();
         }
         return;
       }
@@ -331,7 +362,7 @@ export function ShotReviewModal() {
 
       if (e.code === 'Space' && el.tagName !== 'BUTTON') {
         e.preventDefault();
-        closeFullScreen();
+        handleClose();
         return;
       }
       if (e.key === 'ArrowLeft' && prevId) {
@@ -356,7 +387,7 @@ export function ShotReviewModal() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [target, row, prop, prevId, nextId, cropEditing, closeFullScreen, stepTo, toggleStage]);
+  }, [target, row, prop, prevId, nextId, cropEditing, handleClose, stepTo, toggleStage]);
 
   if (!target || !row || !prop || !track) return null;
 
@@ -371,12 +402,10 @@ export function ShotReviewModal() {
   const displayUrl = highResUrl || localAsset?.reviewUrl || localAsset?.thumbUrl || undefined;
   const posLabel = prop.positionLabel.replace(/\s*#$/, '') || 'Slide';
   const text = (path: RowFieldPath, value: string) => setField(row.id, path, value, { typing: true });
+  const displayedPos = posEdit.key === posKey && posEdit.dirty ? posEdit.value : track.position;
 
   const commitPosition = () => {
-    const trimmed = posDraft.trim();
-    if (trimmed !== track.position) {
-      setField(row.id, trackPath(prop.id, 'position'), trimmed);
-    }
+    flushPendingPosition();
   };
 
   const handleWheelZoom = (e: ReactWheelEvent<HTMLDivElement>) => {
@@ -459,7 +488,7 @@ export function ShotReviewModal() {
         backdropDownRef.current = e.target === e.currentTarget;
       }}
       onMouseUp={(e) => {
-        if (backdropDownRef.current && e.target === e.currentTarget) closeFullScreen();
+        if (backdropDownRef.current && e.target === e.currentTarget) handleClose();
         backdropDownRef.current = false;
       }}
     >
@@ -628,7 +657,7 @@ export function ShotReviewModal() {
               </button>
             )}
 
-            <button type="button" className="icon-btn" onClick={closeFullScreen} title="Close (Space or Esc)">
+            <button type="button" className="icon-btn" onClick={handleClose} title="Close (Space or Esc)">
               <X size={16} />
             </button>
           </div>
@@ -935,7 +964,10 @@ export function ShotReviewModal() {
                     type="button"
                     className={`prop-toggle ${p.id === prop.id ? 'prop-toggle-on' : ''}`}
                     style={propertyStyle(p.color) as CSSProperties}
-                    onClick={() => openFullScreen(row.id, p.id, stageMode)}
+                    onClick={() => {
+                      flushPendingPosition();
+                      openFullScreen(row.id, p.id, stageMode);
+                    }}
                   >
                     {p.name}
                     {hasCustomPropertyAsset(row, p.id) ? ' ★' : ''}
@@ -960,13 +992,34 @@ export function ShotReviewModal() {
                 <input
                   className="field"
                   list="srm-slot-positions"
-                  value={posDraft}
-                  onChange={(e) => setPosDraft(e.target.value)}
+                  value={displayedPos}
+                  onChange={(e) =>
+                    updatePosEdit({
+                      key: posKey,
+                      rowId: row.id,
+                      side: prop.id,
+                      value: e.target.value,
+                      dirty: true,
+                    })
+                  }
                   onBlur={commitPosition}
                   onKeyDown={(e) => {
+                    const inputEl = e.currentTarget;
                     if (e.key === 'Enter') {
                       commitPosition();
-                      (e.target as HTMLElement).blur();
+                      inputEl.blur();
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      updatePosEdit({
+                        key: posKey,
+                        rowId: row.id,
+                        side: prop.id,
+                        value: track.position,
+                        dirty: false,
+                      });
+                      inputEl.blur();
+                      requestAnimationFrame(() => inputEl.blur());
                     }
                   }}
                   placeholder="e.g. 1, Cover…"

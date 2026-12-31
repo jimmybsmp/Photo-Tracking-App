@@ -1,5 +1,18 @@
+import { ensureNewerStamp, stampNow } from '@/lib/identity';
+import {
+  getRowField,
+  rowFieldPaths,
+  type FieldTimes,
+  type PropertyDef,
+  type ReviewNotification,
+  type RowFieldPath,
+  type ShotComment,
+  type ShotRow,
+  type SlotTemplate,
+  type TrackerDocument,
+} from './schema';
+import { useUiStore } from './ui';
 import { useTrackerStore } from './useTrackerStore';
-import type { TrackerDocument } from './schema';
 
 /**
  * Undo/redo for the tracker document.
@@ -27,6 +40,186 @@ let travelling = false;
 type Listener = () => void;
 const listeners = new Set<Listener>();
 const notify = () => listeners.forEach((l) => l());
+
+function sameValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== 'object' || a === null || typeof b !== 'object' || b === null) return false;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/**
+ * Give fresh monotonic stamps to every field, row resurrection/deletion,
+ * header, property, slotTemplate, comment resolution, and notification
+ * changed between `fromDoc` and `toDoc`. Without this, restoring a historical
+ * snapshot via ⌘Z would carry timestamps older than what was already synced to
+ * Elvis, causing the next Elvis sync tick to overwrite the undo!
+ */
+function restampForSync(fromDoc: TrackerDocument, toDoc: TrackerDocument): TrackerDocument {
+  const baseStamp = stampNow();
+
+  // 1. Header
+  let headerTime = toDoc.headerTime;
+  if (!sameValue(fromDoc.header, toDoc.header)) {
+    headerTime = ensureNewerStamp(baseStamp, fromDoc.headerTime, toDoc.headerTime);
+  }
+
+  // 2. Rows & tombstones
+  let rowsChanged = false;
+  const rows: Record<string, ShotRow> = { ...toDoc.rows };
+  const deletedRowIds = { ...fromDoc.deletedRowIds, ...toDoc.deletedRowIds };
+  let tombstonesChanged = Object.keys(deletedRowIds).length !== Object.keys(toDoc.deletedRowIds).length;
+
+  // Rows that existed in `fromDoc` and were removed by undo/redo (e.g. undoing addRow) need fresh tombstones
+  for (const id of Object.keys(fromDoc.rows)) {
+    if (!rows[id]) {
+      const fromRow = fromDoc.rows[id];
+      const prevStamps = fromRow ? Object.values(fromRow.fieldTimes) : [];
+      deletedRowIds[id] = ensureNewerStamp(baseStamp, deletedRowIds[id], ...prevStamps);
+      tombstonesChanged = true;
+    }
+  }
+
+  for (const [id, toRow] of Object.entries(toDoc.rows)) {
+    const fromRow = fromDoc.rows[id];
+    const wasTombstone = fromDoc.deletedRowIds[id] ?? toDoc.deletedRowIds[id];
+    if (deletedRowIds[id]) {
+      delete deletedRowIds[id];
+      tombstonesChanged = true;
+    }
+
+    if (!fromRow) {
+      // Resurrected row (e.g. undoing deleteRows): ensure its newest field stamp strictly beats the tombstone!
+      const nextTimes: FieldTimes = { ...toRow.fieldTimes };
+      const bump = ensureNewerStamp(baseStamp, wasTombstone, ...Object.values(nextTimes));
+      const anchorKey: RowFieldPath = (Object.keys(nextTimes)[0] as RowFieldPath | undefined) ?? 'shotNum';
+      nextTimes[anchorKey] = bump;
+      rows[id] = { ...toRow, fieldTimes: nextTimes };
+      rowsChanged = true;
+      continue;
+    }
+
+    if (fromRow === toRow) continue;
+
+    let fieldTimes: FieldTimes | null = null;
+    const allPaths = new Set<RowFieldPath>([...rowFieldPaths(fromRow), ...rowFieldPaths(toRow)]);
+    for (const path of allPaths) {
+      if (!sameValue(getRowField(fromRow, path), getRowField(toRow, path))) {
+        fieldTimes = fieldTimes ?? { ...toRow.fieldTimes };
+        fieldTimes[path] = ensureNewerStamp(baseStamp, fromRow.fieldTimes[path], toRow.fieldTimes[path]);
+      }
+    }
+
+    let comments: Record<string, ShotComment> | null = null;
+    for (const [cid, toC] of Object.entries(toRow.comments)) {
+      const fromC = fromRow.comments[cid];
+      if (fromC && fromC.resolved !== toC.resolved) {
+        const resStamp = ensureNewerStamp(
+          baseStamp,
+          { t: fromC.resolvedAt, d: fromC.resolvedDevice },
+          { t: toC.resolvedAt, d: toC.resolvedDevice },
+        );
+        comments = comments ?? { ...toRow.comments };
+        comments[cid] = { ...toC, resolvedAt: resStamp.t, resolvedDevice: resStamp.d };
+      }
+    }
+
+    if (fieldTimes || comments) {
+      rows[id] = {
+        ...toRow,
+        ...(fieldTimes ? { fieldTimes } : {}),
+        ...(comments ? { comments } : {}),
+      };
+      rowsChanged = true;
+    }
+  }
+
+  // 3. Properties
+  let properties: Record<string, PropertyDef> | null = null;
+  const allPropIds = new Set([...Object.keys(fromDoc.properties), ...Object.keys(toDoc.properties)]);
+  for (const pid of allPropIds) {
+    const fp = fromDoc.properties[pid];
+    const tp = toDoc.properties[pid];
+    if (!tp) continue;
+    if (
+      !fp ||
+      fp.name !== tp.name ||
+      fp.short !== tp.short ||
+      fp.color !== tp.color ||
+      fp.positionLabel !== tp.positionLabel ||
+      fp.order !== tp.order ||
+      fp.archived !== tp.archived
+    ) {
+      properties = properties ?? { ...toDoc.properties };
+      properties[pid] = { ...tp, t: ensureNewerStamp(baseStamp, fp?.t, tp.t) };
+    }
+  }
+
+  // 4. Slot Page Layout Templates (including tombstoning templates removed by undo)
+  let slotTemplates: Record<string, SlotTemplate> | null = null;
+  const fromTpls = fromDoc.slotTemplates ?? {};
+  const toTpls = toDoc.slotTemplates ?? {};
+  const allTplKeys = new Set([...Object.keys(fromTpls), ...Object.keys(toTpls)]);
+  for (const key of allTplKeys) {
+    const ft = fromTpls[key];
+    const tt = toTpls[key];
+    if (!tt) {
+      if (ft && ft.imageHash) {
+        slotTemplates = slotTemplates ?? { ...toTpls };
+        slotTemplates[key] = {
+          imageHash: '',
+          box: null,
+          layerMode: 'background',
+          t: ensureNewerStamp(baseStamp, ft.t),
+        };
+      }
+      continue;
+    }
+    if (!ft || ft.imageHash !== tt.imageHash || ft.layerMode !== tt.layerMode || !sameValue(ft.box, tt.box)) {
+      slotTemplates = slotTemplates ?? { ...toTpls };
+      slotTemplates[key] = { ...tt, t: ensureNewerStamp(baseStamp, ft?.t, tt.t) };
+    }
+  }
+
+  // 5. Notifications
+  let notifications: Record<string, ReviewNotification> | null = null;
+  const fromNotifs = fromDoc.notifications ?? {};
+  const toNotifs = toDoc.notifications ?? {};
+  for (const [nid, tn] of Object.entries(toNotifs)) {
+    const fn = fromNotifs[nid];
+    if (fn && fn.acknowledged !== tn.acknowledged) {
+      const nStamp = ensureNewerStamp(
+        baseStamp,
+        { t: Math.max(fn.at, fn.acknowledgedAt), d: fn.acknowledgedDevice || fn.senderDevice },
+        { t: Math.max(tn.at, tn.acknowledgedAt), d: tn.acknowledgedDevice || tn.senderDevice },
+      );
+      notifications = notifications ?? { ...toNotifs };
+      notifications[nid] = tn.acknowledged
+        ? { ...tn, acknowledgedAt: nStamp.t, acknowledgedDevice: nStamp.d }
+        : { ...tn, at: nStamp.t, senderDevice: nStamp.d };
+    }
+  }
+
+  if (
+    headerTime === toDoc.headerTime &&
+    !rowsChanged &&
+    !tombstonesChanged &&
+    !properties &&
+    !slotTemplates &&
+    !notifications
+  ) {
+    return toDoc;
+  }
+
+  return {
+    ...toDoc,
+    headerTime,
+    ...(rowsChanged ? { rows } : {}),
+    ...(tombstonesChanged ? { deletedRowIds } : {}),
+    ...(properties ? { properties } : {}),
+    ...(slotTemplates ? { slotTemplates } : {}),
+    ...(notifications ? { notifications } : {}),
+  };
+}
 
 /**
  * Strip heavy 1600px `reviewUrl` strings from assets in older undo snapshots
@@ -92,8 +285,19 @@ function apply(doc: TrackerDocument) {
       doc,
       revision: s.revision + 1,
       selectedRowIds: s.selectedRowIds.filter((id) => Boolean(doc.rows[id])),
+      pinnedRowIds: s.pinnedRowIds.filter((id) => Boolean(doc.rows[id])),
       activeRowId: s.activeRowId && doc.rows[s.activeRowId] ? s.activeRowId : null,
     }));
+    const ui = useUiStore.getState();
+    if (ui.focusedShot && !doc.rows[ui.focusedShot.rowId]) {
+      ui.setFocusedShot(null);
+    }
+    if (ui.cropEditTarget && !doc.rows[ui.cropEditTarget.rowId]) {
+      ui.setCropEditTarget(null);
+    }
+    if (ui.fullScreenTarget && !doc.rows[ui.fullScreenTarget.rowId]) {
+      ui.closeFullScreen();
+    }
   } finally {
     travelling = false;
   }
@@ -103,15 +307,17 @@ function apply(doc: TrackerDocument) {
 export function undo(): void {
   const previous = past.pop();
   if (!previous) return;
-  future.push(useTrackerStore.getState().doc);
-  apply(previous);
+  const current = useTrackerStore.getState().doc;
+  future.push(current);
+  apply(restampForSync(current, previous));
 }
 
 export function redo(): void {
   const next = future.pop();
   if (!next) return;
-  past.push(useTrackerStore.getState().doc);
-  apply(next);
+  const current = useTrackerStore.getState().doc;
+  past.push(current);
+  apply(restampForSync(current, next));
 }
 
 /** Drop the stack — after opening a file or starting a new project. */

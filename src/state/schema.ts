@@ -1363,6 +1363,9 @@ export function effectiveElvisAsset(
     if (t.elvisAssetId) {
       return { assetId: t.elvisAssetId, name: t.elvisName, path: t.elvisPath, isOverride: true };
     }
+    if (t.imageHash) {
+      return { assetId: '', name: '', path: '', isOverride: true };
+    }
   }
   return { assetId: row.elvisAssetId, name: row.elvisName, path: row.elvisPath, isOverride: false };
 }

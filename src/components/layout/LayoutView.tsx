@@ -288,6 +288,21 @@ export function LayoutView() {
       .filter((sl) => sl.mains.length > 0 || sl.alts.length > 0);
   }, [allSlots, doc.rows, doc.assets, prop, outlineFilter, trimmedSearch]);
 
+  // Publish currently visible Layout card order so Spacebar always opens a visible shot on the active tab
+  const visibleRowIds = useMemo(
+    () => slots.flatMap((sl) => [...sl.mains, ...sl.alts]),
+    [slots],
+  );
+  useEffect(() => {
+    useUiStore.getState().setLayoutVisibleIds(visibleRowIds);
+  }, [visibleRowIds]);
+  useEffect(
+    () => () => {
+      useUiStore.getState().setLayoutVisibleIds(null);
+    },
+    [],
+  );
+
   // When searching, also count matches in OTHER properties so users can jump straight to a shot on another tab
   const otherPropertyMatches = useMemo(() => {
     if (!trimmedSearch || !prop) return [];
@@ -341,14 +356,26 @@ export function LayoutView() {
 
   const selectProp = (id: string) => {
     setChosen(id);
-    useUiStore.getState().setActivePropertyId(id);
+    const ui = useUiStore.getState();
+    ui.setActivePropertyId(id);
+    ui.setCropEditTarget(null);
+    setHoveredSlotRow({});
     setOutlineFilter('all');
+    if (activeRowId && doc.rows[activeRowId]?.tracks[id]?.on) {
+      ui.setFocusedShot({ rowId: activeRowId, side: id });
+    } else {
+      if (activeRowId) openRow(null);
+      ui.setFocusedShot(null);
+    }
   };
 
   const jumpToShotOnProperty = (targetPropId: string, targetRowId: string) => {
     setChosen(targetPropId);
-    useUiStore.getState().setActivePropertyId(targetPropId);
-    useUiStore.getState().setFocusedShot({ rowId: targetRowId, side: targetPropId });
+    const ui = useUiStore.getState();
+    ui.setActivePropertyId(targetPropId);
+    ui.setCropEditTarget(null);
+    ui.setFocusedShot({ rowId: targetRowId, side: targetPropId });
+    setHoveredSlotRow({});
     setOutlineFilter('all');
     openRow(targetRowId);
   };
@@ -888,12 +915,15 @@ function LayoutCardImpl({
 
   const setCropEditing = (next: boolean | ((prev: boolean) => boolean)) => {
     const resolved = typeof next === 'function' ? next(cropEditing) : next;
+    if (resolved) {
+      useUiStore.getState().setFocusedShot({ rowId, side: prop.id });
+    }
     setCropEditTarget(resolved ? { rowId, side: prop.id } : null);
   };
 
   const [loadedDim, setLoadedDim] = useState<{ w: number; h: number } | null>(null);
   const [liveCropUi, setLiveCropUi] = useState<Crop | null>(null);
-  const [dragTarget, setDragTarget] = useState<'before' | 'after' | 'swap' | null>(null);
+  const [dragTarget, setDragTarget] = useState<'before' | 'after' | null>(null);
   const [fileDropOver, setFileDropOver] = useState(false);
   const [showElvisInline, setShowElvisInline] = useState(false);
 
@@ -908,8 +938,18 @@ function LayoutCardImpl({
   const effectiveHash = row ? effectiveImageHash(row, prop.id) : null;
   const asset = effectiveHash ? allAssets[effectiveHash] : undefined;
   const saved = row ? trackOf(row, prop.id).crop : null;
-  const savedPos = row ? trackOf(row, prop.id).position : '';
-  const [posDraft, setPosDraft] = useState(savedPos);
+  const posKey = `${rowId}::${prop.id}`;
+  const [posEdit, setPosEdit] = useState<{ key: string; value: string; dirty: boolean }>({
+    key: posKey,
+    value: '',
+    dirty: false,
+  });
+  const posEditRef = useRef(posEdit);
+  posEditRef.current = posEdit;
+  const updatePosEdit = (next: { key: string; value: string; dirty: boolean }) => {
+    posEditRef.current = next;
+    setPosEdit(next);
+  };
 
   const needsHighRes = cropEditing || expanded || (saved?.zoom ?? 1) > 1.35 || width >= 400;
   const url = asset ? (needsHighRes ? asset.reviewUrl || asset.thumbUrl : asset.thumbUrl || asset.reviewUrl) : undefined;
@@ -918,10 +958,6 @@ function LayoutCardImpl({
   useEffect(() => {
     setLoadedDim(null);
   }, [url]);
-
-  useEffect(() => {
-    setPosDraft(savedPos);
-  }, [savedPos]);
 
   useEffect(() => {
     live.current = saved;
@@ -951,9 +987,12 @@ function LayoutCardImpl({
     return () => window.removeEventListener('keydown', done);
   }, [cropEditing, setCropEditTarget]);
 
-  // Clear file drop ring cleanly if OS drop finishes anywhere
+  // Clear file & card drop highlights cleanly if any drag finishes anywhere in the window
   useEffect(() => {
-    const clear = () => setFileDropOver(false);
+    const clear = () => {
+      setFileDropOver(false);
+      setDragTarget(null);
+    };
     window.addEventListener('drop', clear, true);
     window.addEventListener('dragend', clear, true);
     return () => {
@@ -1028,7 +1067,7 @@ function LayoutCardImpl({
   };
 
   const onDown = (e: ReactPointerEvent) => {
-    if (!cropEditing || useComposite) return;
+    if (!cropEditing || useComposite || e.button !== 0) return;
     e.preventDefault();
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     drag.current = { x: e.clientX, y: e.clientY, start: place(live.current)?.shown ?? live.current ?? NO_CROP };
@@ -1054,8 +1093,10 @@ function LayoutCardImpl({
   const notes = row.notes.trim();
   const canMoveLeft = siblingIndex > 0;
   const canMoveRight = siblingIndex < siblingIds.length - 1;
+  const canDragReorder = !cropEditing && !expanded && siblingIds.length > 1;
 
   const toggleRole = () => {
+    useUiStore.getState().setFocusedShot({ rowId, side });
     if (kind === 'alt' && slotMainIds.length === 1) {
       setField(slotMainIds[0], trackPath(prop.id, 'selectType'), 'alt');
       setField(rowId, trackPath(prop.id, 'selectType'), 'main');
@@ -1064,11 +1105,22 @@ function LayoutCardImpl({
     }
   };
 
+  const displayedPos = posEdit.key === posKey && posEdit.dirty ? posEdit.value : track.position;
+
   const commitPosition = () => {
-    const trimmed = posDraft.trim();
+    const cur = posEditRef.current;
+    if (cur.key !== posKey || !cur.dirty) return;
+    const trimmed = cur.value.trim();
+    updatePosEdit({ key: posKey, value: trimmed, dirty: false });
     if (trimmed !== track.position) {
       setField(rowId, trackPath(side, 'position'), trimmed);
     }
+  };
+
+  const handleCloseInlineEditor = () => {
+    commitPosition();
+    useUiStore.getState().setFocusedShot({ rowId, side });
+    openRow(null);
   };
 
   const handleCardClick = () => {
@@ -1078,17 +1130,31 @@ function LayoutCardImpl({
   };
 
   const handleOpenFullScreen = (mode?: 'photo' | 'layout' | 'compare') => {
+    commitPosition();
     useUiStore.getState().setFocusedShot({ rowId, side });
     useUiStore.getState().openFullScreen(rowId, side, mode);
   };
 
+  /**
+   * Compute the exact insertion side ('before' | 'after') from pointer geometry
+   * and sibling adjacency so dropping onto an immediate neighbor always moves
+   * past that neighbor (zero dead zones) and `dragleave` across child DOM nodes
+   * can never corrupt the drop side.
+   */
+  const resolveSiblingDropSide = (draggedRowId: string, rect: DOMRect, clientX: number): 'before' | 'after' => {
+    const draggedIdx = siblingIds.indexOf(draggedRowId);
+    if (draggedIdx === siblingIndex - 1) return 'after';
+    if (draggedIdx === siblingIndex + 1) return 'before';
+    return clientX > rect.left + rect.width / 2 ? 'after' : 'before';
+  };
+
   const onFrameDragStart = (e: ReactDragEvent<HTMLElement>) => {
-    if (cropEditing || expanded) {
+    if (!canDragReorder) {
       e.preventDefault();
       return;
     }
     const target = e.target as HTMLElement;
-    if (['INPUT', 'SELECT', 'BUTTON', 'TEXTAREA'].includes(target.tagName)) {
+    if (['INPUT', 'SELECT', 'BUTTON', 'TEXTAREA'].includes(target.tagName) || target.closest('button')) {
       e.preventDefault();
       return;
     }
@@ -1105,20 +1171,26 @@ function LayoutCardImpl({
       return;
     }
     const d = activeLayoutDrag;
-    if (!d || d.rowId === rowId || d.propId !== prop.id || d.position !== slotPosition) return;
+    // Strict same-property, same-slot, same-role (Select vs Alt) guard so dragging never switches sections!
+    if (!d || d.rowId === rowId || d.propId !== prop.id || d.position !== slotPosition || d.kind !== kind) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'move';
-    if (d.kind !== kind) {
-      setDragTarget('swap');
-      return;
-    }
     const rect = e.currentTarget.getBoundingClientRect();
-    const isAfter = e.clientX > rect.left + rect.width / 2;
-    setDragTarget(isAfter ? 'after' : 'before');
+    const nextSide = resolveSiblingDropSide(d.rowId, rect, e.clientX);
+    if (dragTarget !== nextSide) setDragTarget(nextSide);
   };
 
   const onDragLeave = (e: ReactDragEvent<HTMLElement>) => {
-    if (e.currentTarget === e.target || !e.currentTarget.contains(e.relatedTarget as Node | null)) {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const stillInside =
+      e.clientX > rect.left &&
+      e.clientX < rect.right &&
+      e.clientY > rect.top &&
+      e.clientY < rect.bottom;
+    if (stillInside && e.relatedTarget && e.currentTarget.contains(e.relatedTarget as Node)) {
+      return;
+    }
+    if (!stillInside) {
       if (dragTarget) setDragTarget(null);
       if (fileDropOver) setFileDropOver(false);
     }
@@ -1131,6 +1203,7 @@ function LayoutCardImpl({
       setDragTarget(null);
       setFileDropOver(false);
       const droppedFile = e.dataTransfer.files[0];
+      useUiStore.getState().setFocusedShot({ rowId, side });
       // On a shared shot (2+ properties), dropping onto this property's card sets this property's retouch only!
       void (async () => {
         await importInto(rowId, droppedFile, isSharedShot ? side : null);
@@ -1142,24 +1215,32 @@ function LayoutCardImpl({
       })();
       return;
     }
-    e.preventDefault();
     const d = activeLayoutDrag;
-    const dropMode = dragTarget;
     setDragTarget(null);
     activeLayoutDrag = null;
-    if (!d || d.rowId === rowId || d.propId !== prop.id || d.position !== slotPosition) return;
+    if (!d || d.rowId === rowId || d.propId !== prop.id || d.position !== slotPosition || d.kind !== kind) return;
+    e.preventDefault();
+    e.stopPropagation();
 
-    if (d.kind !== kind) {
-      setField(d.rowId, trackPath(prop.id, 'selectType'), kind);
-      setField(rowId, trackPath(prop.id, 'selectType'), d.kind);
-      return;
-    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    const dropSide = resolveSiblingDropSide(d.rowId, rect, e.clientX);
+    useUiStore.getState().setFocusedShot({ rowId: d.rowId, side: prop.id });
 
-    if (dropMode === 'before') {
+    if (dropSide === 'before') {
       reorderRow(d.rowId, rowId);
     } else {
       const nextSibling = siblingIds[siblingIndex + 1] ?? null;
-      reorderRow(d.rowId, nextSibling);
+      if (nextSibling === d.rowId) return;
+      // When placing at the end of this section, insert right after the current last sibling (`rowId`)
+      // rather than at the very end of `doc.rowIds` (which could contain other slots/properties).
+      if (!nextSibling) {
+        const allIds = useTrackerStore.getState().doc.rowIds.filter((id) => id !== d.rowId);
+        const targetIdx = allIds.indexOf(rowId);
+        const afterRowInDoc = targetIdx >= 0 ? (allIds[targetIdx + 1] ?? null) : null;
+        reorderRow(d.rowId, afterRowInDoc);
+      } else {
+        reorderRow(d.rowId, nextSibling);
+      }
     }
   };
 
@@ -1212,10 +1293,7 @@ function LayoutCardImpl({
         .filter(Boolean)
         .join(' ')}
       style={{ width: cardWidth }}
-      onMouseEnter={() => {
-        onHoverChange(true);
-        if (!expanded) useUiStore.getState().setFocusedShot({ rowId, side });
-      }}
+      onMouseEnter={() => onHoverChange(true)}
       onMouseLeave={() => onHoverChange(false)}
       onDragOver={onDragOver}
       onDragLeave={onDragLeave}
@@ -1227,7 +1305,7 @@ function LayoutCardImpl({
         ref={frameRef}
         className={`lc-frame lc-frame-outline-${outline.id} ${useComposite ? 'lc-frame-composite' : ''} ${cropEditing ? 'lc-frame-editing' : ''}`}
         style={useComposite ? undefined : { height }}
-        draggable={!cropEditing && !expanded}
+        draggable={canDragReorder}
         onDragStart={onFrameDragStart}
         onPointerDown={onDown}
         onPointerMove={onMove}
@@ -1238,8 +1316,8 @@ function LayoutCardImpl({
           cropEditing
             ? 'Drag to move · scroll to zoom'
             : isSharedShot
-              ? `Click to edit in-place · Drop photo to update ${prop.name} preview only · Press Space for full screen`
-              : 'Click to edit in-place · Press Space for full screen · Drop photo to replace'
+              ? `Click to select & edit · Drop photo to update ${prop.name} preview only · Press Space for full screen`
+              : 'Click to select & edit · Press Space for full screen · Drop photo to replace'
         }
       >
         {useComposite && slotBgAsset && slotBox ? (
@@ -1265,7 +1343,7 @@ function LayoutCardImpl({
               decoding="async"
               draggable={false}
               className={natural ? 'lc-placed' : ''}
-              style={place(saved)?.style}
+              style={place(liveCropUi ?? saved)?.style}
               onLoad={(e) => setLoadedDim({ w: e.currentTarget.naturalWidth || 1, h: e.currentTarget.naturalHeight || 1 })}
             />
             {cropEditing && (
@@ -1280,6 +1358,7 @@ function LayoutCardImpl({
             className="lc-empty lc-empty-btn no-print"
             onClick={(e) => {
               e.stopPropagation();
+              useUiStore.getState().setFocusedShot({ rowId, side });
               useUiStore.getState().requestAltPhotoPicker(rowId);
             }}
             title="Click to choose a photo or drop a JPEG directly onto this card"
@@ -1337,7 +1416,10 @@ function LayoutCardImpl({
                   type="button"
                   className="lc-action-btn"
                   disabled={!canMoveLeft}
-                  onClick={() => moveRowAmongSiblings(rowId, siblingIds, -1)}
+                  onClick={() => {
+                    useUiStore.getState().setFocusedShot({ rowId, side });
+                    moveRowAmongSiblings(rowId, siblingIds, -1);
+                  }}
                   title="Move earlier in this slot"
                 >
                   ←
@@ -1346,7 +1428,10 @@ function LayoutCardImpl({
                   type="button"
                   className="lc-action-btn"
                   disabled={!canMoveRight}
-                  onClick={() => moveRowAmongSiblings(rowId, siblingIds, 1)}
+                  onClick={() => {
+                    useUiStore.getState().setFocusedShot({ rowId, side });
+                    moveRowAmongSiblings(rowId, siblingIds, 1);
+                  }}
                   title="Move later in this slot"
                 >
                   →
@@ -1558,7 +1643,9 @@ function LayoutCardImpl({
                 </span>
               </button>
             ) : (
-              <span className="lc-edit-cue no-print">Click to edit · Space</span>
+              <span className="lc-edit-cue no-print">
+                {isFocused ? 'Selected · Space' : 'Click to edit · Space'}
+              </span>
             )}
           </div>
         </figcaption>
@@ -1589,7 +1676,7 @@ function LayoutCardImpl({
               <button
                 type="button"
                 className="icon-btn"
-                onClick={() => openRow(null)}
+                onClick={handleCloseInlineEditor}
                 title="Close editor (Esc)"
               >
                 <X size={14} />
@@ -1613,13 +1700,20 @@ function LayoutCardImpl({
               <input
                 className="field field-sm"
                 list={`layout-positions-${prop.id}`}
-                value={posDraft}
-                onChange={(e) => setPosDraft(e.target.value)}
+                value={displayedPos}
+                onChange={(e) => updatePosEdit({ key: posKey, value: e.target.value, dirty: true })}
                 onBlur={commitPosition}
                 onKeyDown={(e) => {
+                  const inputEl = e.currentTarget;
                   if (e.key === 'Enter') {
                     commitPosition();
-                    (e.target as HTMLElement).blur();
+                    inputEl.blur();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    updatePosEdit({ key: posKey, value: track.position, dirty: false });
+                    inputEl.blur();
+                    requestAnimationFrame(() => inputEl.blur());
                   }
                 }}
                 placeholder="e.g. 1, Cover"

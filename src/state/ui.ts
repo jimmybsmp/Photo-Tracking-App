@@ -65,6 +65,9 @@ interface UiStore {
   /** Shot card currently in interactive aspect-locked Resize / Crop mode on the Layout page. */
   cropEditTarget: { rowId: string; side: string } | null;
   setCropEditTarget: (target: { rowId: string; side: string } | null) => void;
+  /** Ordered row IDs currently visible on the active Layout tab (null when LayoutView is unmounted). */
+  layoutVisibleIds: string[] | null;
+  setLayoutVisibleIds: (ids: string[] | null) => void;
   /** Open the bulk Shift / Renumber Slides modal for a property. */
   renumberTarget: RenumberTarget | null;
   openRenumber: (target: RenumberTarget) => void;
@@ -117,6 +120,20 @@ export const useUiStore = create<UiStore>((set, get) => ({
   requestAltPhotoPicker: (rowId) => set({ pendingAltPhotoRowId: rowId }),
   cropEditTarget: null,
   setCropEditTarget: (target) => set({ cropEditTarget: target }),
+  layoutVisibleIds: null,
+  setLayoutVisibleIds: (ids) =>
+    set((s) => {
+      if (s.layoutVisibleIds === ids) return s;
+      if (
+        s.layoutVisibleIds &&
+        ids &&
+        s.layoutVisibleIds.length === ids.length &&
+        s.layoutVisibleIds.every((id, i) => id === ids[i])
+      ) {
+        return s;
+      }
+      return { layoutVisibleIds: ids };
+    }),
   renumberTarget: null,
   openRenumber: (target) => set({ renumberTarget: target }),
   closeRenumber: () => set({ renumberTarget: null }),

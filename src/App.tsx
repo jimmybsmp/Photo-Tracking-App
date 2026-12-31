@@ -254,9 +254,8 @@ export default function App() {
       const store = useTrackerStore.getState();
       const ui = useUiStore.getState();
 
-      // Spacebar opens the full-screen review & inline-edit studio for the focused/selected shot.
+      // Spacebar opens the full-screen review & inline-edit studio for the selected shot.
       if (e.code === 'Space' && store.doc.rowIds.length > 0 && target.tagName !== 'BUTTON') {
-        e.preventDefault();
         const props = propertyList(store.doc.properties);
         const activeProp =
           ui.activePropertyId && props.some((p) => p.id === ui.activePropertyId)
@@ -266,21 +265,48 @@ export default function App() {
         let targetRowId: string | null = null;
         let targetSide: string = activeProp;
 
-        if (ui.focusedShot && store.doc.rows[ui.focusedShot.rowId]) {
-          targetRowId = ui.focusedShot.rowId;
-          targetSide = props.some((p) => p.id === ui.focusedShot!.side) ? ui.focusedShot.side : activeProp;
-        } else if (store.activeRowId && store.doc.rows[store.activeRowId]) {
-          targetRowId = store.activeRowId;
-          const rowSides = activeSides(store.doc.rows[store.activeRowId], props);
-          targetSide = rowSides.includes(activeProp) ? activeProp : (rowSides[0] ?? activeProp);
-        } else {
-          const slots = layoutSlots(store.doc, activeProp, store.filters.retoucher);
-          const firstInLayout = slots[0]?.mains[0] ?? slots[0]?.alts[0] ?? store.doc.rowIds[0] ?? null;
-          targetRowId = firstInLayout;
+        if (store.view === 'layout') {
+          const visibleIds = ui.layoutVisibleIds;
+          const isVisibleOnTab = (id: string | null | undefined): id is string => {
+            if (!id) return false;
+            const r = store.doc.rows[id];
+            if (!r || !r.tracks[activeProp]?.on) return false;
+            return visibleIds === null || visibleIds.includes(id);
+          };
+
+          if (ui.cropEditTarget?.side === activeProp && isVisibleOnTab(ui.cropEditTarget.rowId)) {
+            targetRowId = ui.cropEditTarget.rowId;
+          } else if (isVisibleOnTab(store.activeRowId)) {
+            targetRowId = store.activeRowId;
+          } else if (ui.focusedShot?.side === activeProp && isVisibleOnTab(ui.focusedShot.rowId)) {
+            targetRowId = ui.focusedShot.rowId;
+          } else if (visibleIds !== null) {
+            targetRowId = visibleIds[0] ?? null;
+          } else {
+            const slots = layoutSlots(store.doc, activeProp, store.filters.retoucher);
+            targetRowId = slots[0]?.mains[0] ?? slots[0]?.alts[0] ?? null;
+          }
           targetSide = activeProp;
+        } else {
+          const candidateId =
+            (store.activeRowId && store.doc.rows[store.activeRowId] ? store.activeRowId : null) ??
+            store.selectedRowIds.find((id) => Boolean(store.doc.rows[id])) ??
+            (ui.focusedShot && store.doc.rows[ui.focusedShot.rowId] ? ui.focusedShot.rowId : null) ??
+            store.doc.rowIds[0] ??
+            null;
+          if (candidateId) {
+            targetRowId = candidateId;
+            const rowSides = activeSides(store.doc.rows[candidateId], props);
+            const preferred =
+              ui.focusedShot?.rowId === candidateId && props.some((p) => p.id === ui.focusedShot!.side)
+                ? ui.focusedShot.side
+                : activeProp;
+            targetSide = rowSides.includes(preferred) ? preferred : (rowSides[0] ?? activeProp);
+          }
         }
 
         if (targetRowId) {
+          e.preventDefault();
           ui.setFocusedShot({ rowId: targetRowId, side: targetSide });
           ui.openFullScreen(targetRowId, targetSide);
         }
@@ -310,16 +336,34 @@ export default function App() {
       }
 
       const digit = /^Digit([1-5])$/.exec(e.code);
-      const hotkeyRowId = store.activeRowId ?? ui.focusedShot?.rowId ?? null;
-      if (digit && hotkeyRowId) {
+      if (digit) {
+        const props = propertyList(store.doc.properties);
+        const activeProp =
+          ui.activePropertyId && props.some((p) => p.id === ui.activePropertyId)
+            ? ui.activePropertyId
+            : props[0]?.id ?? 'mag';
+        let hotkeyRowId: string | null = null;
+        if (store.view === 'layout') {
+          if (ui.cropEditTarget?.side === activeProp && store.doc.rows[ui.cropEditTarget.rowId]?.tracks[activeProp]?.on) {
+            hotkeyRowId = ui.cropEditTarget.rowId;
+          } else if (store.activeRowId && store.doc.rows[store.activeRowId]?.tracks[activeProp]?.on) {
+            hotkeyRowId = store.activeRowId;
+          } else if (ui.focusedShot?.side === activeProp && store.doc.rows[ui.focusedShot.rowId]?.tracks[activeProp]?.on) {
+            hotkeyRowId = ui.focusedShot.rowId;
+          }
+        } else {
+          hotkeyRowId = store.activeRowId ?? ui.focusedShot?.rowId ?? null;
+        }
+        if (!hotkeyRowId) return;
         const row = store.doc.rows[hotkeyRowId];
         if (!row) return;
-        const props = propertyList(store.doc.properties);
         const sides = activeSides(row, props);
         const preferredSide =
-          !e.shiftKey && ui.focusedShot?.rowId === hotkeyRowId && sides.includes(ui.focusedShot.side)
-            ? ui.focusedShot.side
-            : sides[e.shiftKey ? 1 : 0];
+          store.view === 'layout' && !e.shiftKey && sides.includes(activeProp)
+            ? activeProp
+            : !e.shiftKey && ui.focusedShot?.rowId === hotkeyRowId && sides.includes(ui.focusedShot.side)
+              ? ui.focusedShot.side
+              : sides[e.shiftKey ? 1 : 0];
         const stage = applicableStages(row)[Number(digit[1]) - 1];
         if (!preferredSide || !stage) return;
         e.preventDefault();
