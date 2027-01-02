@@ -47,7 +47,15 @@ import {
 } from '@/state/selectors';
 import { createHash } from 'node:crypto';
 import { useTrackerStore } from '@/state/useTrackerStore';
-import { redo, startHistory, undo } from '@/state/history';
+import { redo, restoreDocumentSnapshot, startHistory, undo } from '@/state/history';
+import {
+  clearRestorePoints,
+  deleteRestorePoint,
+  listRestorePoints,
+  loadRestorePoint,
+  saveRestorePoint,
+} from '@/lib/snapshots';
+import { analyzePropertyPhotos, detectImportBatches, matchCleanupRows } from '@/lib/cleanup';
 import { getIdentity, setIdentity } from '@/lib/identity';
 import { buildDelta, mergeDelta } from '@/lib/delta';
 import { normalizeElvisConfig, type ElvisConfig } from '@/lib/elvis/types';
@@ -1846,6 +1854,206 @@ async function main() {
         afterSharedDrop.rows[rid].imageHash === sharedLocalDrop.hash &&
         sharedPayload(afterSharedDrop).rows[rid]?.imageHash === sharedLocalDrop.hash &&
         Boolean(photosPayload(afterSharedDrop).assets[sharedLocalDrop.hash]),
+    );
+  }
+
+  // v0.7.4: Restore Points, Accidental .ptdelta Undo, Bulk Clean Up Wave Detection & Delete Property + Photos
+  console.log('\nRestore Points, accidental .ptdelta undo, Bulk Clean Up & Property removal');
+  {
+    await clearRestorePoints();
+    const s = useTrackerStore.getState();
+    s.newProject();
+    s.setHeader({ event: 'Shoot A' });
+    s.setElvisFile('/PhotoTrack/ShootA.ptdelta');
+    const aOrig1 = fakeAsset('02C9001.jpg', new Uint8Array([240, 1]));
+    const aOrig2 = fakeAsset('02C9002.jpg', new Uint8Array([240, 2]));
+    const [origId1, origId2] = s.addRowsFromAssets([aOrig1, aOrig2], {
+      propIds: ['mag'],
+      position: '1',
+      shotNums: ['02C9001', '02C9002'],
+    });
+    const beforeAccidentDoc = useTrackerStore.getState().doc;
+
+    // 1. Save a Restore Point before accidentally merging a second .ptdelta with 50 shots
+    const rpMeta = await saveRestorePoint(beforeAccidentDoc, {
+      label: 'Before importing ShootB.ptdelta (+50 shots)',
+      kind: 'delta-import',
+    });
+    const listed = await listRestorePoints();
+    check(
+      'saveRestorePoint & listRestorePoints store snapshot metadata accurately',
+      listed.length === 1 &&
+        listed[0].id === rpMeta.id &&
+        listed[0].shotCount === 2 &&
+        listed[0].elvisFile === '/PhotoTrack/ShootA.ptdelta',
+      listed,
+    );
+
+    // Simulate accidentally merging Shoot B's .ptdelta (50 shots from another device at an earlier timestamp)
+    const shootBDoc = emptyDocument();
+    shootBDoc.header.event = 'Shoot B';
+    const bStamp = { t: Date.now() - 3 * 3600_000, d: 'other-mac-99', u: 'OtherEditor' };
+    for (let i = 1; i <= 50; i++) {
+      const bAsset = fakeAsset(`09X${String(i).padStart(4, '0')}.jpg`, new Uint8Array([241, i]));
+      shootBDoc.assets[bAsset.hash] = bAsset;
+      let r = touchRowField(
+        {
+          ...beforeAccidentDoc.rows[origId1],
+          id: `shootb-row-${i}`,
+          shotNum: '',
+          notes: '',
+          imageHash: null,
+          elvisAssetId: '',
+          elvisName: '',
+          elvisPath: '',
+          tracks: {},
+          fieldTimes: {},
+          comments: {},
+        },
+        'shotNum',
+        `09X${String(i).padStart(4, '0')}`,
+        bStamp,
+      );
+      r = touchRowField(r, 'imageHash', bAsset.hash, bStamp);
+      r = touchRowField(r, 'pr.on', true, bStamp);
+      r = touchRowField(r, 'pr.position', String(i), bStamp);
+      shootBDoc.rows[r.id] = r;
+      shootBDoc.rowIds.push(r.id);
+    }
+    const shootBDelta = buildDelta(shootBDoc, 0);
+    const mergedAccident = mergeDelta(beforeAccidentDoc, shootBDelta);
+    s.applyMergedDoc(mergedAccident.doc);
+    check(
+      'accidental .ptdelta merge adds all 50 foreign shots into the open project',
+      useTrackerStore.getState().doc.rowIds.length === 52,
+    );
+
+    // 2. Bulk Clean Up wave detector separates the 50 accidental Shoot B shots from the 2 original Shoot A shots
+    const waves = detectImportBatches(useTrackerStore.getState().doc);
+    const shootBWave = waves.find((w) => w.rowIds.length === 50);
+    const matchedByPrefix = matchCleanupRows(useTrackerStore.getState().doc, { kind: 'all' }, '09X');
+    check(
+      'detectImportBatches isolates the 50-shot accidental .ptdelta wave cleanly & prefix search matches all 50',
+      waves.length === 2 &&
+        Boolean(shootBWave) &&
+        shootBWave!.user === 'OtherEditor' &&
+        matchedByPrefix.length === 50,
+      { waveSizes: waves.map((w) => ({ user: w.user, count: w.rowIds.length })), matchedByPrefix: matchedByPrefix.length },
+    );
+
+    // 3. Restoring the Restore Point rolls back all 50 accidental shots AND tombstones them for Elvis sync!
+    const loadedRp = await loadRestorePoint(rpMeta.id);
+    check('loadRestorePoint rehydrates full snapshot document', Boolean(loadedRp) && loadedRp!.doc.rowIds.length === 2);
+    restoreDocumentSnapshot(loadedRp!.doc);
+    const afterRestore = useTrackerStore.getState().doc;
+    const afterNextElvisTick = mergeDelta(afterRestore, shootBDelta);
+    check(
+      'restoreDocumentSnapshot removes all 50 accidental shots with causal tombstones so Elvis sync never brings them back',
+      afterRestore.rowIds.length === 2 &&
+        Boolean(afterRestore.rows[origId1]) &&
+        Boolean(afterRestore.rows[origId2]) &&
+        !afterRestore.rows['shootb-row-1'] &&
+        afterNextElvisTick.doc.rowIds.length === 2,
+      { afterRestoreCount: afterRestore.rowIds.length, afterElvisCount: afterNextElvisTick.doc.rowIds.length },
+    );
+
+    // 4. Cross-elvisFile rollback disconnects from ShootB.ptdelta without polluting ShootA with ShootB tombstones
+    s.setElvisFile('/PhotoTrack/ShootB.ptdelta');
+    const joinedWrongFile = mergeDelta(useTrackerStore.getState().doc, shootBDelta);
+    s.applyMergedDoc(joinedWrongFile.doc);
+    restoreDocumentSnapshot(loadedRp!.doc);
+    const afterDisconnectRestore = useTrackerStore.getState().doc;
+    check(
+      'restoring across different elvisFile paths switches back to ShootA.ptdelta cleanly without tombstoning ShootB',
+      afterDisconnectRestore.elvisFile === '/PhotoTrack/ShootA.ptdelta' &&
+        afterDisconnectRestore.rowIds.length === 2 &&
+        !afterDisconnectRestore.deletedRowIds['shootb-row-1'],
+    );
+    await deleteRestorePoint(rpMeta.id);
+    check('deleteRestorePoint removes the snapshot', (await listRestorePoints()).length === 0);
+
+    // 5. Remove Entire Property + Connected Photos (`removePropertyAndShots`)
+    s.newProject();
+    const drillId = s.addProperty('Photo Drill');
+    const d1 = fakeAsset('DRILL_01.jpg', new Uint8Array([250, 1]));
+    const d2 = fakeAsset('DRILL_02.jpg', new Uint8Array([250, 2]));
+    const sharedImg = fakeAsset('SHARED_01.jpg', new Uint8Array([250, 3]));
+    const customDrillImg = fakeAsset('SHARED_01_DRILL_RETOUCH.jpg', new Uint8Array([250, 4]));
+    const drillTpl = fakeAsset('DRILL_BG.jpg', new Uint8Array([250, 5]));
+
+    const [drillOnly1, drillOnly2] = s.addRowsFromAssets([d1, d2], {
+      propIds: [drillId],
+      position: '1',
+      shotNums: ['DRILL_01', 'DRILL_02'],
+    });
+    const [sharedRowId] = s.addRowsFromAssets([sharedImg], {
+      propIds: ['mag', drillId],
+      position: '2',
+      shotNums: ['SHARED_01'],
+    });
+    s.assignImage(sharedRowId, customDrillImg, drillId);
+    s.setSlotTemplate(drillId, '1', { image: drillTpl, box: { x: 10, y: 10, w: 80, h: 80 }, layerMode: 'background' });
+
+    const beforePropDelete = useTrackerStore.getState().doc;
+    const breakdown = analyzePropertyPhotos(beforePropDelete, drillId);
+    check(
+      'analyzePropertyPhotos separates exclusive vs shared shots and counts slot templates',
+      breakdown.total === 3 &&
+        breakdown.exclusiveIds.length === 2 &&
+        breakdown.sharedIds.length === 1 &&
+        breakdown.templateCount === 1,
+      breakdown,
+    );
+
+    // 5a. Safe exclusive removal: deletes the 2 Photo Drill-only shots, unlinks shared shot from Photo Drill (keeping it on Magazine!), tombstones templates, archives property
+    const remRes = s.removePropertyAndShots(drillId, 'exclusive');
+    const afterPropDelete = useTrackerStore.getState().doc;
+    const propDelta = buildDelta(afterPropDelete, 0);
+    const syncedRemote = mergeDelta(beforePropDelete, propDelta).doc;
+    check(
+      'removePropertyAndShots("exclusive") deletes exclusive photos, preserves shared shots on other properties, clears templates, and syncs cleanly',
+      remRes.deletedCount === 2 &&
+        remRes.unlinkedCount === 1 &&
+        remRes.templatesCleared === 1 &&
+        afterPropDelete.properties[drillId].archived === true &&
+        !afterPropDelete.rows[drillOnly1] &&
+        !afterPropDelete.rows[drillOnly2] &&
+        Boolean(afterPropDelete.rows[sharedRowId]) &&
+        afterPropDelete.rows[sharedRowId].tracks.mag.on === true &&
+        afterPropDelete.rows[sharedRowId].tracks[drillId].on === false &&
+        afterPropDelete.rows[sharedRowId].tracks[drillId].imageHash === '' &&
+        !afterPropDelete.assets[d1.hash] &&
+        !afterPropDelete.assets[customDrillImg.hash] &&
+        !afterPropDelete.assets[drillTpl.hash] &&
+        Boolean(afterPropDelete.assets[sharedImg.hash]) &&
+        syncedRemote.properties[drillId].archived === true &&
+        !syncedRemote.rows[drillOnly1] &&
+        !syncedRemote.rows[drillOnly2] &&
+        syncedRemote.rows[sharedRowId].tracks[drillId].on === false,
+      { remRes, archived: afterPropDelete.properties[drillId].archived },
+    );
+
+    // 5b. Single ⌘Z undo() brings back the entire property, all 3 shots, and its template!
+    undo();
+    const afterPropUndo = useTrackerStore.getState().doc;
+    check(
+      'single undo() restores the removed property, all deleted photos, and its slot templates',
+      afterPropUndo.properties[drillId].archived === false &&
+        Boolean(afterPropUndo.rows[drillOnly1]) &&
+        Boolean(afterPropUndo.rows[drillOnly2]) &&
+        afterPropUndo.rows[sharedRowId].tracks[drillId].on === true &&
+        afterPropUndo.slotTemplates[slotTemplateKey(drillId, '1')]?.imageHash === drillTpl.hash,
+    );
+
+    // 5c. Nuclear "all" mode deletes ALL connected shots including shared ones
+    const remAllRes = s.removePropertyAndShots(drillId, 'all');
+    const afterPropDeleteAll = useTrackerStore.getState().doc;
+    check(
+      'removePropertyAndShots("all") deletes ALL connected photos including shared ones and prunes all assets',
+      remAllRes.deletedCount === 3 &&
+        afterPropDeleteAll.rowIds.length === 0 &&
+        Object.keys(afterPropDeleteAll.assets).length === 0 &&
+        afterPropDeleteAll.properties[drillId].archived === true,
     );
   }
 

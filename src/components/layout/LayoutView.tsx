@@ -6,11 +6,13 @@ import {
   useState,
   type CSSProperties,
   type DragEvent as ReactDragEvent,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import {
   ArrowUpDown,
   Bell,
+  CheckSquare,
   Columns2,
   Crop as CropIcon,
   ImagePlus,
@@ -23,6 +25,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useTrackerStore } from '@/state/useTrackerStore';
 import { useUiStore } from '@/state/ui';
 import {
@@ -55,6 +58,7 @@ import {
 import { stampTime } from '@/lib/format';
 import { parsePositionNumber } from '@/lib/renumber';
 import { useIdentity, useProperties, useRetouchers } from '@/components/ui/hooks';
+import { BatchBar } from '@/components/grid/BatchBar';
 import { useFileImport } from '@/components/grid/useFileImport';
 import { ElvisLink } from '@/components/inspector/ElvisLink';
 import {
@@ -159,6 +163,10 @@ export function LayoutView() {
   const setFilters = useTrackerStore((s) => s.setFilters);
   const activeRowId = useTrackerStore((s) => s.activeRowId);
   const openRow = useTrackerStore((s) => s.openRow);
+  const selectedRowIds = useTrackerStore(useShallow((s) => s.selectedRowIds));
+  const selectRows = useTrackerStore((s) => s.select);
+  const toggleSelect = useTrackerStore((s) => s.toggleSelect);
+  const clearSelection = useTrackerStore((s) => s.clearSelection);
   const storeActivePropId = useUiStore((s) => s.activePropertyId);
   const focusedShot = useUiStore((s) => s.focusedShot);
   const cropEditTarget = useUiStore((s) => s.cropEditTarget);
@@ -176,7 +184,12 @@ export function LayoutView() {
   const [searchQuery, setSearchQuery] = useState('');
   const [hoveredSlotRow, setHoveredSlotRow] = useState<Record<string, string | null>>({});
   const [dropSlotKey, setDropSlotKey] = useState<string | null>(null);
+  const [selectMode, setSelectMode] = useState(false);
+  const lastSelectedRef = useRef<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const isSelecting = selectMode || selectedRowIds.length > 0;
+  const selectedSet = useMemo(() => new Set(selectedRowIds), [selectedRowIds]);
 
   // Sync property selection if Overview, TopBar, PropertiesDialog, or ImportPhotosModal switches activePropertyId.
   useEffect(() => {
@@ -212,15 +225,27 @@ export function LayoutView() {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
         const ui = useUiStore.getState();
-        if (ui.fullScreenTarget || ui.qcMarkupTarget || ui.propertiesOpen || ui.pendingPhotoImport || ui.renumberTarget) return;
+        if (
+          ui.fullScreenTarget ||
+          ui.qcMarkupTarget ||
+          ui.propertiesOpen ||
+          ui.pendingPhotoImport ||
+          ui.renumberTarget ||
+          ui.restorePointsOpen ||
+          ui.bulkCleanupOpen
+        ) {
+          return;
+        }
         e.preventDefault();
         searchInputRef.current?.focus();
         searchInputRef.current?.select();
+      } else if (e.key === 'Escape' && selectMode && useTrackerStore.getState().selectedRowIds.length === 0) {
+        setSelectMode(false);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [selectMode]);
 
   // Clear local slot drop highlight reliably on any drop or dragend anywhere in the window.
   useEffect(() => {
@@ -361,11 +386,45 @@ export function LayoutView() {
     ui.setCropEditTarget(null);
     setHoveredSlotRow({});
     setOutlineFilter('all');
+    if (selectedRowIds.length > 0) clearSelection();
+    setSelectMode(false);
+    lastSelectedRef.current = null;
     if (activeRowId && doc.rows[activeRowId]?.tracks[id]?.on) {
       ui.setFocusedShot({ rowId: activeRowId, side: id });
     } else {
       if (activeRowId) openRow(null);
       ui.setFocusedShot(null);
+    }
+  };
+
+  const handleCardToggleSelect = (rowId: string, shiftKey: boolean) => {
+    if (activeRowId) openRow(null);
+    if (!selectMode) setSelectMode(true);
+    if (shiftKey && lastSelectedRef.current && lastSelectedRef.current !== rowId) {
+      const a = visibleRowIds.indexOf(lastSelectedRef.current);
+      const b = visibleRowIds.indexOf(rowId);
+      if (a >= 0 && b >= 0) {
+        const [lo, hi] = a < b ? [a, b] : [b, a];
+        const merged = new Set(selectedRowIds);
+        for (let i = lo; i <= hi; i++) merged.add(visibleRowIds[i]);
+        selectRows([...merged]);
+        lastSelectedRef.current = rowId;
+        return;
+      }
+    }
+    toggleSelect(rowId);
+    lastSelectedRef.current = rowId;
+  };
+
+  const toggleSlotSelection = (slotRowIds: string[]) => {
+    if (slotRowIds.length === 0) return;
+    if (!selectMode) setSelectMode(true);
+    const allIn = slotRowIds.every((id) => selectedSet.has(id));
+    if (allIn) {
+      const remove = new Set(slotRowIds);
+      selectRows(selectedRowIds.filter((id) => !remove.has(id)));
+    } else {
+      selectRows([...new Set([...selectedRowIds, ...slotRowIds])]);
     }
   };
 
@@ -572,6 +631,36 @@ export function LayoutView() {
               </span>
             </div>
             <div className="layout-head-right">
+              {totalShots > 0 && (
+                <>
+                  <button
+                    type="button"
+                    className={`btn btn-sm no-print ${isSelecting ? 'btn-primary' : ''}`}
+                    onClick={() => {
+                      if (isSelecting) {
+                        clearSelection();
+                        setSelectMode(false);
+                      } else {
+                        if (activeRowId) openRow(null);
+                        setSelectMode(true);
+                      }
+                    }}
+                    title="Select multiple photos (or Shift+Click a range) to bulk edit or delete"
+                  >
+                    <CheckSquare size={12} />
+                    <span>{selectedRowIds.length > 0 ? `Select (${selectedRowIds.length})` : isSelecting ? 'Selecting…' : 'Select'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost no-print"
+                    onClick={() => useUiStore.getState().openBulkCleanup()}
+                    title="Bulk remove photos by import wave, property, unplaced status, or shot # prefix"
+                  >
+                    <Trash2 size={12} />
+                    <span>Clean Up…</span>
+                  </button>
+                </>
+              )}
               {placed.length > 0 && (
                 <button
                   type="button"
@@ -722,6 +811,18 @@ export function LayoutView() {
                         <span className="muted small">
                           {slot.mains.length} sel · {slot.alts.length} alt
                         </span>
+                        {isSelecting && slotRowIds.length > 0 && (
+                          <button
+                            type="button"
+                            className={`slot-select-btn no-print ${slotRowIds.every((id) => selectedSet.has(id)) ? 'is-all' : ''}`}
+                            onClick={() => toggleSlotSelection(slotRowIds)}
+                            title={`Select or deselect all ${slotRowIds.length} shot(s) in this slot`}
+                          >
+                            {slotRowIds.every((id) => selectedSet.has(id))
+                              ? `✓ Slot selected (${slotRowIds.length})`
+                              : `Select slot (${slotRowIds.length})`}
+                          </button>
+                        )}
                         {parsedSlotNum && (
                           <button
                             type="button"
@@ -744,6 +845,17 @@ export function LayoutView() {
                       <>
                         <span className="slot-kind">Not placed yet</span>
                         <span className="muted small">No {prop.positionLabel.toLowerCase()} set</span>
+                        {isSelecting && slotRowIds.length > 0 && (
+                          <button
+                            type="button"
+                            className={`slot-select-btn no-print ${slotRowIds.every((id) => selectedSet.has(id)) ? 'is-all' : ''}`}
+                            onClick={() => toggleSlotSelection(slotRowIds)}
+                          >
+                            {slotRowIds.every((id) => selectedSet.has(id))
+                              ? `✓ All unplaced (${slotRowIds.length})`
+                              : `Select all unplaced (${slotRowIds.length})`}
+                          </button>
+                        )}
                       </>
                     )}
 
@@ -784,6 +896,9 @@ export function LayoutView() {
                             slotBgAsset={slotBgAsset}
                             slotBox={slotTpl?.box ?? null}
                             slotLayerMode={slotTpl?.layerMode ?? 'background'}
+                            selectMode={isSelecting}
+                            isSelected={selectedSet.has(id)}
+                            onToggleSelect={handleCardToggleSelect}
                             onJumpToProperty={jumpToShotOnProperty}
                             onHoverChange={(hovering) =>
                               setHoveredSlotRow((prev) => ({ ...prev, [slotKey]: hovering ? id : null }))
@@ -835,6 +950,9 @@ export function LayoutView() {
                             slotBgAsset={slotBgAsset}
                             slotBox={slotTpl?.box ?? null}
                             slotLayerMode={slotTpl?.layerMode ?? 'background'}
+                            selectMode={isSelecting}
+                            isSelected={selectedSet.has(id)}
+                            onToggleSelect={handleCardToggleSelect}
                             onJumpToProperty={jumpToShotOnProperty}
                             onHoverChange={(hovering) =>
                               setHoveredSlotRow((prev) => ({ ...prev, [slotKey]: hovering ? id : null }))
@@ -850,6 +968,14 @@ export function LayoutView() {
           )}
         </div>
       </div>
+
+      <BatchBar
+        activeProp={prop}
+        visibleIds={visibleRowIds}
+        selectMode={selectMode}
+        onExitSelectMode={() => setSelectMode(false)}
+        onOpenCleanup={() => useUiStore.getState().openBulkCleanup()}
+      />
     </div>
   );
 }
@@ -871,6 +997,9 @@ function LayoutCardImpl({
   slotBgAsset,
   slotBox,
   slotLayerMode,
+  selectMode,
+  isSelected,
+  onToggleSelect,
   onJumpToProperty,
   onHoverChange,
 }: {
@@ -888,6 +1017,9 @@ function LayoutCardImpl({
   slotBgAsset?: AssetMeta;
   slotBox: { x: number; y: number; w: number; h: number } | null;
   slotLayerMode: SlotTemplateLayerMode;
+  selectMode: boolean;
+  isSelected: boolean;
+  onToggleSelect: (rowId: string, shiftKey: boolean) => void;
   onJumpToProperty: (propId: string, rowId: string) => void;
   onHoverChange: (hovering: boolean) => void;
 }) {
@@ -1093,7 +1225,7 @@ function LayoutCardImpl({
   const notes = row.notes.trim();
   const canMoveLeft = siblingIndex > 0;
   const canMoveRight = siblingIndex < siblingIds.length - 1;
-  const canDragReorder = !cropEditing && !expanded && siblingIds.length > 1;
+  const canDragReorder = !selectMode && !cropEditing && !expanded && siblingIds.length > 1;
 
   const toggleRole = () => {
     useUiStore.getState().setFocusedShot({ rowId, side });
@@ -1123,8 +1255,13 @@ function LayoutCardImpl({
     openRow(null);
   };
 
-  const handleCardClick = () => {
+  const handleCardClick = (e: ReactMouseEvent) => {
     if (cropEditing) return;
+    if (selectMode || e.metaKey || e.ctrlKey || e.shiftKey) {
+      e.preventDefault();
+      onToggleSelect(rowId, e.shiftKey);
+      return;
+    }
     useUiStore.getState().setFocusedShot({ rowId, side });
     openRow(expanded ? null : rowId);
   };
@@ -1286,7 +1423,9 @@ function LayoutCardImpl({
         `layout-card-${kind}`,
         `lc-outline-${outline.id}`,
         expanded ? 'layout-card-expanded' : '',
-        isFocused && !expanded ? 'layout-card-focused' : '',
+        isFocused && !expanded && !isSelected ? 'layout-card-focused' : '',
+        isSelected ? 'layout-card-selected' : '',
+        selectMode ? 'layout-card-selecting' : '',
         fileDropOver ? 'layout-card-file-drop' : '',
         dragTarget ? `layout-card-drop-${dragTarget}` : '',
       ]
@@ -1313,11 +1452,13 @@ function LayoutCardImpl({
         onPointerCancel={onUp}
         onClick={handleCardClick}
         title={
-          cropEditing
-            ? 'Drag to move · scroll to zoom'
-            : isSharedShot
-              ? `Click to select & edit · Drop photo to update ${prop.name} preview only · Press Space for full screen`
-              : 'Click to select & edit · Press Space for full screen · Drop photo to replace'
+          selectMode
+            ? 'Click to select/deselect · Shift+Click to select a range'
+            : cropEditing
+              ? 'Drag to move · scroll to zoom'
+              : isSharedShot
+                ? `Click to select & edit · Drop photo to update ${prop.name} preview only · Press Space for full screen`
+                : 'Click to select & edit · Press Space for full screen · Drop photo to replace'
         }
       >
         {useComposite && slotBgAsset && slotBox ? (
@@ -1358,18 +1499,44 @@ function LayoutCardImpl({
             className="lc-empty lc-empty-btn no-print"
             onClick={(e) => {
               e.stopPropagation();
+              if (selectMode || e.metaKey || e.ctrlKey || e.shiftKey) {
+                onToggleSelect(rowId, e.shiftKey);
+                return;
+              }
               useUiStore.getState().setFocusedShot({ rowId, side });
               useUiStore.getState().requestAltPhotoPicker(rowId);
             }}
-            title="Click to choose a photo or drop a JPEG directly onto this card"
+            title={
+              selectMode
+                ? 'Click to select/deselect this shot'
+                : 'Click to choose a photo or drop a JPEG directly onto this card'
+            }
           >
             <ImagePlus size={18} strokeWidth={1.7} />
             <span>Choose or drop photo</span>
           </button>
         )}
 
+        {/* Multi-select checkbox (visible in Select Mode or when selected) */}
+        {(selectMode || isSelected) && (
+          <button
+            type="button"
+            className={`lc-select-check no-print ${isSelected ? 'is-checked' : ''}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleSelect(rowId, e.shiftKey);
+            }}
+            aria-label={isSelected ? 'Deselect shot' : 'Select shot'}
+            title="Click to toggle selection · Shift+Click for a range"
+          >
+            {isSelected ? '✓' : ''}
+          </button>
+        )}
+
         {/* Role pill (top-left) */}
-        <span className={`lc-role-badge select-badge ${kind === 'main' ? 'select-badge-main' : 'select-badge-alt'}`}>
+        <span
+          className={`lc-role-badge select-badge ${kind === 'main' ? 'select-badge-main' : 'select-badge-alt'} ${selectMode || isSelected ? 'lc-role-shifted' : ''}`}
+        >
           {kind === 'main'
             ? siblingIds.length > 1
               ? `SELECT #${siblingIndex + 1}`

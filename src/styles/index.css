@@ -9696,3 +9696,466 @@ textarea.field {
 
 
 
+
+/* --- v0.7.4: Actionable Undo toasts, Restore Points, Bulk Clean Up, Property Delete & Layout Multi-Select --- */
+
+.toast {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.toast-action {
+  pointer-events: auto;
+  flex-shrink: 0;
+  padding: 3px 9px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.toast-action:hover {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #0b111a;
+}
+
+/* Property Manager: Delete Property + Photos inline confirmation */
+.prop-item-wrap {
+  display: flex;
+  flex-direction: column;
+  border-radius: 8px;
+  background: var(--chrome-900);
+  border: 1px solid var(--chrome-700);
+  border-left: 4px solid var(--prop);
+  overflow: hidden;
+}
+.prop-item-wrap .prop-item {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.prop-delete-trigger:hover {
+  color: #fca5a5;
+  border-color: rgba(248, 113, 113, 0.55);
+  background: rgba(220, 38, 38, 0.16);
+}
+.prop-delete-panel {
+  border-top: 1px solid rgba(248, 113, 113, 0.35);
+  background: rgba(127, 29, 29, 0.2);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.prop-delete-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.prop-delete-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.prop-delete-opt {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--chrome-700);
+  background: rgba(16, 18, 21, 0.65);
+  font-size: 12px;
+  cursor: pointer;
+}
+.prop-delete-opt.is-selected {
+  border-color: rgba(248, 113, 113, 0.65);
+  background: rgba(220, 38, 38, 0.14);
+}
+.prop-delete-opt input[type='radio'] {
+  margin-top: 2px;
+}
+
+/* Layout Multi-Select cards & Slot Select button */
+.layout-card-selecting .lc-frame {
+  cursor: pointer;
+}
+.layout-card-selected {
+  box-shadow: 0 0 0 2.5px var(--accent), 0 8px 24px rgba(56, 189, 248, 0.28);
+  border-color: var(--accent) !important;
+}
+.lc-select-check {
+  position: absolute;
+  top: 7px;
+  left: 7px;
+  z-index: 6;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  border: 2px solid rgba(255, 255, 255, 0.85);
+  background: rgba(11, 15, 22, 0.72);
+  color: #0b111a;
+  font-size: 13px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+}
+.lc-select-check.is-checked {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #071019;
+}
+.lc-role-shifted {
+  left: 34px !important;
+}
+.slot-select-btn {
+  margin-top: 4px;
+  padding: 3px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--chrome-600);
+  background: var(--chrome-850);
+  color: var(--chrome-100);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: center;
+}
+.slot-select-btn:hover {
+  border-color: var(--accent);
+  color: #fff;
+}
+.slot-select-btn.is-all {
+  background: rgba(56, 189, 248, 0.18);
+  border-color: var(--accent);
+  color: #bae6fd;
+}
+.batchbar-idle {
+  justify-content: flex-start;
+}
+.batch-retoucher-input {
+  width: 118px;
+}
+
+/* Restore Points Modal */
+.rp-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.rp-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 6px;
+  padding: 28px 16px;
+  border-radius: 8px;
+  border: 1px dashed var(--chrome-700);
+  background: var(--chrome-900);
+}
+.rp-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 55vh;
+  overflow-y: auto;
+}
+.rp-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--chrome-900);
+  border: 1px solid var(--chrome-700);
+}
+.rp-item-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.rp-item-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.rp-item-label {
+  font-size: 13px;
+  color: var(--chrome-50);
+}
+.rp-item-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.rp-kind-pill {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--chrome-800);
+  border: 1px solid var(--chrome-600);
+  color: var(--chrome-200);
+}
+.rp-kind-elvis-join,
+.rp-kind-elvis-sync,
+.rp-kind-delta-import {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #bae6fd;
+}
+.rp-kind-bulk-delete,
+.rp-kind-property-delete {
+  background: rgba(248, 113, 113, 0.16);
+  border-color: rgba(248, 113, 113, 0.45);
+  color: #fecaca;
+}
+.rp-safe-note {
+  color: #86efac;
+  font-weight: 600;
+}
+.rp-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* Bulk Clean Up Modal */
+.bc-quick-links {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.bc-grid {
+  display: grid;
+  grid-template-columns: 245px minmax(0, 1fr);
+  gap: 14px;
+  min-height: 360px;
+  max-height: 62vh;
+}
+.bc-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow-y: auto;
+  padding-right: 4px;
+  border-right: 1px solid var(--chrome-800);
+}
+.bc-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.bc-section-title {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--chrome-400);
+  margin-bottom: 2px;
+}
+.bc-prop-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.bc-scope-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--chrome-200);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.bc-scope-btn:hover:not(:disabled) {
+  background: var(--chrome-850);
+}
+.bc-scope-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.bc-scope-btn.is-active {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.5);
+  color: #fff;
+}
+.bc-scope-sub {
+  padding-left: 18px;
+  font-size: 11px;
+  color: var(--chrome-300);
+}
+.bc-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--prop, var(--accent));
+  margin-right: 6px;
+  vertical-align: middle;
+}
+.bc-batch-btn {
+  align-items: flex-start;
+}
+.bc-batch-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.bc-main {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  gap: 10px;
+}
+.bc-search-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.bc-search-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 220px;
+}
+.bc-search-wrap .field {
+  flex: 1;
+}
+.bc-check-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.bc-empty {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px dashed var(--chrome-700);
+  border-radius: 8px;
+  padding: 24px;
+}
+.bc-thumb-grid {
+  flex: 1;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+  gap: 8px;
+  align-content: start;
+  padding: 2px;
+}
+.bc-thumb-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  border-radius: 6px;
+  overflow: hidden;
+  border: 2px solid var(--chrome-700);
+  background: var(--chrome-900);
+  padding: 0;
+  cursor: pointer;
+  text-align: left;
+  opacity: 0.52;
+}
+.bc-thumb-card.is-checked {
+  border-color: #f87171;
+  opacity: 1;
+}
+.bc-thumb-card img {
+  width: 100%;
+  height: 70px;
+  object-fit: cover;
+  display: block;
+}
+.bc-thumb-empty {
+  width: 100%;
+  height: 70px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10.5px;
+  color: var(--chrome-400);
+  background: var(--chrome-950);
+}
+.bc-thumb-check {
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  width: 17px;
+  height: 17px;
+  border-radius: 4px;
+  border: 1.5px solid rgba(255, 255, 255, 0.85);
+  background: rgba(11, 15, 22, 0.72);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.bc-thumb-check.is-on {
+  background: #dc2626;
+  border-color: #fca5a5;
+}
+.bc-thumb-label {
+  padding: 4px 5px;
+  font-size: 10px;
+  font-family: var(--font-mono);
+  color: var(--chrome-100);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.bc-footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--chrome-800);
+}
+@media (max-width: 760px) {
+  .bc-grid {
+    grid-template-columns: 1fr;
+  }
+  .bc-sidebar {
+    border-right: 0;
+    border-bottom: 1px solid var(--chrome-800);
+    padding-bottom: 10px;
+    max-height: 180px;
+  }
+}

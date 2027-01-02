@@ -54,7 +54,7 @@ function sameValue(a: unknown, b: unknown): boolean {
  * snapshot via ⌘Z would carry timestamps older than what was already synced to
  * Elvis, causing the next Elvis sync tick to overwrite the undo!
  */
-function restampForSync(fromDoc: TrackerDocument, toDoc: TrackerDocument): TrackerDocument {
+export function restampForSync(fromDoc: TrackerDocument, toDoc: TrackerDocument): TrackerDocument {
   const baseStamp = stampNow();
 
   // 1. Header
@@ -298,6 +298,12 @@ function apply(doc: TrackerDocument) {
     if (ui.fullScreenTarget && !doc.rows[ui.fullScreenTarget.rowId]) {
       ui.closeFullScreen();
     }
+    if (ui.qcMarkupTarget && !doc.rows[ui.qcMarkupTarget.rowId]) {
+      ui.closeQcMarkup();
+    }
+    if (ui.notifyExecTarget && !doc.rows[ui.notifyExecTarget.rowId]) {
+      ui.closeNotifyExec();
+    }
   } finally {
     travelling = false;
   }
@@ -309,7 +315,10 @@ export function undo(): void {
   if (!previous) return;
   const current = useTrackerStore.getState().doc;
   future.push(current);
-  apply(restampForSync(current, previous));
+  // If `elvisFile` changed (e.g. undoing an accidental Join to another shared file),
+  // restore the original project verbatim without injecting tombstones for the other file's shots.
+  const sameSharedFile = current.elvisFile.trim() === previous.elvisFile.trim();
+  apply(sameSharedFile ? restampForSync(current, previous) : previous);
 }
 
 export function redo(): void {
@@ -317,7 +326,39 @@ export function redo(): void {
   if (!next) return;
   const current = useTrackerStore.getState().doc;
   past.push(current);
-  apply(restampForSync(current, next));
+  const sameSharedFile = current.elvisFile.trim() === next.elvisFile.trim();
+  apply(sameSharedFile ? restampForSync(current, next) : next);
+}
+
+/**
+ * Restore a saved Restore Point snapshot into the live store.
+ * - Undoable with ⌘Z (recorded as a normal edit via `applyMergedDoc`).
+ * - Sync-safe: when rolling back within the same Elvis shared file, causally
+ *   restamps removed/reverted items so Elvis propagates the rollback instead of
+ *   overwriting it; when rolling back across different `elvisFile` paths (or
+ *   when `disconnectElvis` is requested), restores cleanly without pushing
+ *   deletions to the other shared file.
+ */
+export function restoreDocumentSnapshot(
+  targetDoc: TrackerDocument,
+  options?: { disconnectElvis?: boolean },
+): void {
+  const store = useTrackerStore.getState();
+  const current = store.doc;
+  const disconnect = Boolean(options?.disconnectElvis);
+  const targetWithFile = disconnect ? { ...targetDoc, elvisFile: '' } : targetDoc;
+  const sameSharedFile = !disconnect && current.elvisFile.trim() === targetWithFile.elvisFile.trim();
+  const nextDoc = sameSharedFile ? restampForSync(current, targetWithFile) : targetWithFile;
+
+  store.applyMergedDoc(nextDoc);
+  store.clearSelection();
+
+  const ui = useUiStore.getState();
+  if (ui.focusedShot && !nextDoc.rows[ui.focusedShot.rowId]) ui.setFocusedShot(null);
+  if (ui.cropEditTarget && !nextDoc.rows[ui.cropEditTarget.rowId]) ui.setCropEditTarget(null);
+  if (ui.fullScreenTarget && !nextDoc.rows[ui.fullScreenTarget.rowId]) ui.closeFullScreen();
+  if (ui.qcMarkupTarget && !nextDoc.rows[ui.qcMarkupTarget.rowId]) ui.closeQcMarkup();
+  if (ui.notifyExecTarget && !nextDoc.rows[ui.notifyExecTarget.rowId]) ui.closeNotifyExec();
 }
 
 /** Drop the stack — after opening a file or starting a new project. */

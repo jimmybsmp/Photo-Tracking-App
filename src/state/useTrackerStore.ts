@@ -208,6 +208,15 @@ interface TrackerStore extends UiState {
   moveProperty: (id: Side, step: -1 | 1) => void;
   /** Hide a property, or bring it back. Nothing in it is deleted. */
   setPropertyArchived: (id: Side, archived: boolean) => void;
+  /**
+   * Remove an entire property (archiving it with a causal stamp so Elvis sync
+   * never resurrects it), clear its slot templates, and delete or unlink its
+   * connected shots in one atomic, undoable step.
+   */
+  removePropertyAndShots: (
+    id: Side,
+    mode: 'exclusive' | 'all' | 'unlink-only',
+  ) => { deletedCount: number; unlinkedCount: number; templatesCleared: number };
 
   /** Attach, adjust the replaceable photo box on, or clear a slot's page/spread layout mockup. */
   setSlotTemplate: (
@@ -710,13 +719,24 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
         for (const [nid, n] of Object.entries(s.doc.notifications ?? {})) {
           if (!gone.has(n.rowId)) notifications[nid] = n;
         }
-        const doc = pruneUnusedAssets({
+        let nextDoc: TrackerDocument = {
           ...s.doc,
           rows,
           rowIds: s.doc.rowIds.filter((id) => !gone.has(id)),
           deletedRowIds,
           notifications,
-        });
+        };
+        if (Object.keys(s.doc.elvisPreviews).length > 0) {
+          let elvisPreviews: TrackerDocument['elvisPreviews'] | null = null;
+          for (const assetId of Object.keys(s.doc.elvisPreviews)) {
+            if (rowsLinkedTo(nextDoc, assetId).length === 0) {
+              elvisPreviews = elvisPreviews ?? { ...s.doc.elvisPreviews };
+              delete elvisPreviews[assetId];
+            }
+          }
+          if (elvisPreviews) nextDoc = { ...nextDoc, elvisPreviews };
+        }
+        const doc = pruneUnusedAssets(nextDoc);
         return {
           doc,
           revision: s.revision + 1,
@@ -1382,6 +1402,137 @@ export const useTrackerStore = create<TrackerStore>((set, get) => {
           lastEdit: uniqueEdit(),
         };
       }),
+
+    removePropertyAndShots: (id, mode) => {
+      let summary = { deletedCount: 0, unlinkedCount: 0, templatesCleared: 0 };
+      const stamp = stampNow();
+      const deletedSet = new Set<string>();
+
+      set((s) => {
+        const current = s.doc.properties[id];
+        if (!current) return s;
+
+        const otherVisibleIds = propertyList(s.doc.properties)
+          .map((p) => p.id)
+          .filter((pid) => pid !== id);
+
+        const nextRows: Record<string, ShotRow> = { ...s.doc.rows };
+        const nextDeleted = { ...s.doc.deletedRowIds };
+        let deletedCount = 0;
+        let unlinkedCount = 0;
+
+        for (const rowId of s.doc.rowIds) {
+          const row = nextRows[rowId];
+          if (!row || !row.tracks[id]?.on) continue;
+
+          const onOtherVisible = otherVisibleIds.some((oid) => Boolean(row.tracks[oid]?.on));
+          const shouldDelete = mode === 'all' || (mode === 'exclusive' && !onOtherVisible);
+
+          if (shouldDelete) {
+            const prevStamps = Object.values(row.fieldTimes);
+            delete nextRows[rowId];
+            nextDeleted[rowId] = ensureNewerStamp(stamp, nextDeleted[rowId], ...prevStamps);
+            deletedSet.add(rowId);
+            deletedCount++;
+          } else {
+            let updated = touchLocalField(row, trackPath(id, 'on'), false, stamp);
+            const t = trackOf(updated, id);
+            if (t.imageHash) updated = touchLocalField(updated, trackPath(id, 'imageHash'), '', stamp);
+            if (t.elvisAssetId) {
+              updated = touchLocalField(updated, trackPath(id, 'elvisAssetId'), '', stamp);
+              updated = touchLocalField(updated, trackPath(id, 'elvisName'), '', stamp);
+              updated = touchLocalField(updated, trackPath(id, 'elvisPath'), '', stamp);
+            }
+            nextRows[rowId] = updated;
+            unlinkedCount++;
+          }
+        }
+
+        // Tombstone every Page Layout template belonging to this property so Elvis sync removes them too.
+        const tplPrefix = `${id}::`;
+        let nextTemplates = s.doc.slotTemplates ?? {};
+        let templatesCleared = 0;
+        for (const [key, tpl] of Object.entries(s.doc.slotTemplates ?? {})) {
+          if (!key.startsWith(tplPrefix)) continue;
+          if (tpl?.imageHash || tpl?.box) {
+            if (nextTemplates === (s.doc.slotTemplates ?? {})) nextTemplates = { ...(s.doc.slotTemplates ?? {}) };
+            nextTemplates[key] = {
+              imageHash: '',
+              box: null,
+              layerMode: 'background',
+              t: ensureNewerStamp(stamp, tpl?.t),
+            };
+            templatesCleared++;
+          }
+        }
+
+        const nextNotifications: Record<string, ReviewNotification> = {};
+        for (const [nid, n] of Object.entries(s.doc.notifications ?? {})) {
+          if (!deletedSet.has(n.rowId) && n.side !== id) nextNotifications[nid] = n;
+        }
+
+        const nextProperties = {
+          ...s.doc.properties,
+          [id]: { ...current, archived: true, t: ensureNewerStamp(stamp, current.t) },
+        };
+
+        let nextDoc: TrackerDocument = {
+          ...s.doc,
+          properties: nextProperties,
+          rows: nextRows,
+          rowIds: deletedSet.size > 0 ? s.doc.rowIds.filter((rid) => !deletedSet.has(rid)) : s.doc.rowIds,
+          deletedRowIds: nextDeleted,
+          slotTemplates: nextTemplates,
+          notifications: nextNotifications,
+        };
+
+        if (Object.keys(s.doc.elvisPreviews).length > 0) {
+          let elvisPreviews: TrackerDocument['elvisPreviews'] | null = null;
+          for (const assetId of Object.keys(s.doc.elvisPreviews)) {
+            if (rowsLinkedTo(nextDoc, assetId).length === 0) {
+              elvisPreviews = elvisPreviews ?? { ...s.doc.elvisPreviews };
+              delete elvisPreviews[assetId];
+            }
+          }
+          if (elvisPreviews) nextDoc = { ...nextDoc, elvisPreviews };
+        }
+
+        nextDoc = pruneUnusedAssets(nextDoc);
+        summary = { deletedCount, unlinkedCount, templatesCleared };
+
+        return {
+          doc: nextDoc,
+          revision: s.revision + 1,
+          lastEdit: uniqueEdit(),
+          selectedRowIds: s.selectedRowIds.filter((rid) => !deletedSet.has(rid)),
+          pinnedRowIds: s.pinnedRowIds.filter((rid) => !deletedSet.has(rid)),
+          activeRowId: s.activeRowId && deletedSet.has(s.activeRowId) ? null : s.activeRowId,
+        };
+      });
+
+      const ui = useUiStore.getState();
+      if (ui.activePropertyId === id) {
+        const nextFirst = propertyList(get().doc.properties)[0]?.id ?? null;
+        ui.setActivePropertyId(nextFirst);
+      }
+      if (ui.focusedShot && (ui.focusedShot.side === id || deletedSet.has(ui.focusedShot.rowId))) {
+        ui.setFocusedShot(null);
+      }
+      if (ui.cropEditTarget && (ui.cropEditTarget.side === id || deletedSet.has(ui.cropEditTarget.rowId))) {
+        ui.setCropEditTarget(null);
+      }
+      if (ui.fullScreenTarget && (ui.fullScreenTarget.side === id || deletedSet.has(ui.fullScreenTarget.rowId))) {
+        ui.closeFullScreen();
+      }
+      if (ui.qcMarkupTarget && (ui.qcMarkupTarget.side === id || deletedSet.has(ui.qcMarkupTarget.rowId))) {
+        ui.closeQcMarkup();
+      }
+      if (ui.notifyExecTarget && (ui.notifyExecTarget.side === id || deletedSet.has(ui.notifyExecTarget.rowId))) {
+        ui.closeNotifyExec();
+      }
+
+      return summary;
+    },
 
     setSlotTemplate: (side, position, patch, options) =>
       set((s) => {

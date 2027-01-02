@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { isDesktop } from '@/lib/desktop';
 import {
   importOpticPlanFromElvis,
+  inspectSharedFile,
   listOpticPlanElvisFiles,
   listSharedFiles,
   saveElvisConfig,
@@ -14,10 +15,11 @@ import {
 import { factsOf } from '@/lib/elvis/link';
 import { TRACKING_FOLDER, suggestTrackingPath, trackingPathProblem } from '@/lib/elvis/sharedFile';
 import { isConfigured, type ElvisConfig, type ElvisHit, type ElvisTestStep } from '@/lib/elvis/types';
-import { formatOpticPlanSummary, importOpticPlanFileAction } from '@/lib/fileActions';
+import { formatOpticPlanSummary, importOpticPlanFileAction, newWindowAction } from '@/lib/fileActions';
 import { timeAgo } from '@/lib/format';
 import { toast } from '@/lib/toast';
 import { useTrackerStore } from '@/state/useTrackerStore';
+import { useUiStore } from '@/state/ui';
 import { useNow } from '@/components/ui/hooks';
 import { Modal } from '@/components/ui/Modal';
 
@@ -58,7 +60,7 @@ export function ElvisPanel({ onClose }: { onClose: () => void }) {
   return (
     <Modal onClose={onClose} title="WoodWing Elvis" wide>
       <ConnectionSection />
-      <SharingSection />
+      <SharingSection onClose={onClose} />
       <OpticPlanSection onDone={onClose} />
       <p className="muted small elvis-footnote">
         <strong>Linking shots:</strong> once a retoucher's first pass is in Elvis, they open the shot and, under Elvis,
@@ -203,23 +205,23 @@ function ConnectionSection() {
 
 /* ------------------------------------------------------------------ */
 
-function SharingSection() {
+function SharingSection({ onClose }: { onClose: () => void }) {
   const connected = useSyncStore((s) => isConfigured(s.config));
-  const path = useTrackerStore((s) => s.doc.elvisFile);
+  const path = useTrackerStore((s) => s.doc.elvisFile.trim());
   return (
     <Section n={2} title="Share this project">
       {!connected ? (
         <p className="muted small">Fill in the connection above first.</p>
       ) : path ? (
-        <SharedStatus path={path} />
+        <SharedStatus path={path} onClose={onClose} />
       ) : (
-        <StartOrJoin />
+        <StartOrJoin onClose={onClose} />
       )}
     </Section>
   );
 }
 
-function SharedStatus({ path }: { path: string }) {
+function SharedStatus({ path, onClose }: { path: string; onClose: () => void }) {
   const status = useSyncStore((s) => s.status);
   const lastResult = useSyncStore((s) => s.lastResult);
   const lastSyncAt = useSyncStore((s) => s.lastSyncAt);
@@ -273,9 +275,29 @@ function SharedStatus({ path }: { path: string }) {
         </p>
       )}
       <p className="muted small">Every site on this shoot uses this same file. Each change is saved as a new version of it in Elvis.</p>
-      <div className="row-gap">
+      <div className="row-gap" style={{ flexWrap: 'wrap' }}>
         <button type="button" className="btn btn-primary" onClick={() => void syncNow()} disabled={status === 'syncing'}>
           {status === 'syncing' ? 'Syncing…' : 'Sync now'}
+        </button>
+        <button
+          type="button"
+          className="btn"
+          onClick={() => {
+            onClose();
+            useUiStore.getState().openRestorePoints();
+          }}
+        >
+          Restore Points / Undo Sync…
+        </button>
+        <button
+          type="button"
+          className="btn btn-ghost"
+          onClick={() => {
+            onClose();
+            useUiStore.getState().openBulkCleanup();
+          }}
+        >
+          Bulk Clean Up…
         </button>
         <button
           type="button"
@@ -291,7 +313,7 @@ function SharedStatus({ path }: { path: string }) {
   );
 }
 
-function StartOrJoin() {
+function StartOrJoin({ onClose }: { onClose: () => void }) {
   const event = useTrackerStore((s) => s.doc.header.event);
   const name = useTrackerStore((s) => s.doc.header.name);
   const shotCount = useTrackerStore((s) => s.doc.rowIds.length);
@@ -304,19 +326,37 @@ function StartOrJoin() {
   const problem = trackingPathProblem(path);
 
   const share = async (target: string, joining: boolean) => {
-    if (joining && shotCount > 0) {
-      const ok = confirm(
-        `Join “${target}”? Its shots will be added to the ${shotCount} already in this project. ` +
-          'To keep them apart, choose Cancel, then File → New project, and join from there.',
-      );
-      if (!ok) return;
-    }
     setBusy(true);
     try {
+      if (shotCount > 0) {
+        const info = await inspectSharedFile(target);
+        if (info?.exists && info.rowCount > 0) {
+          const remoteLabel = info.eventName ? `“${info.eventName}” (${target.split('/').pop()})` : `“${target.split('/').pop()}”`;
+          const ok = confirm(
+            `${remoteLabel} already exists in Elvis with ${info.rowCount} shot${info.rowCount === 1 ? '' : 's'} ` +
+              `(${info.newRowCount} new to this project).\n\n` +
+              `Connecting it here will COMBINE those shots with the ${shotCount} already open in this window and upload both together.\n\n` +
+              `To open it separately in its own window without combining, click Cancel and choose “Open in New Window”.\n\n` +
+              `Click OK only if you really want to merge them (a Restore Point will be saved automatically first).`,
+          );
+          if (!ok) return;
+        } else if (joining) {
+          const ok = confirm(
+            `Join “${target}”? Its shots will be merged with the ${shotCount} already in this project.\n\n` +
+              `To open it separately without combining, click Cancel and use “Open in New Window”.`,
+          );
+          if (!ok) return;
+        }
+      }
       await shareProject(target);
     } finally {
       setBusy(false);
     }
+  };
+
+  const openInNewWin = async (target: string) => {
+    await newWindowAction({ joinElvis: target });
+    onClose();
   };
 
   const list = async () => {
@@ -345,7 +385,7 @@ function StartOrJoin() {
         <input className="field" value={path} onChange={(e) => setPath(e.target.value)} placeholder={`${TRACKING_FOLDER}/Gala 2026.ptdelta`} />
         {problem && <p className="field-error small">{problem}</p>}
         <button type="button" className="btn btn-primary" disabled={Boolean(problem) || busy} onClick={() => void share(path.trim(), false)}>
-          {busy ? 'Sharing…' : 'Share'}
+          {busy ? 'Checking…' : 'Share'}
         </button>
       </div>
 
@@ -366,9 +406,45 @@ function StartOrJoin() {
               return (
                 <li key={f.id}>
                   <span className="file-name">{String(f.name).replace(/\.ptdelta$/i, '')}</span>
-                  <button type="button" className="btn btn-sm btn-primary" disabled={busy} onClick={() => void share(target, true)}>
-                    Join
-                  </button>
+                  <div className="row-gap" style={{ gap: 4 }}>
+                    {shotCount > 0 ? (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          disabled={busy}
+                          onClick={() => void openInNewWin(target)}
+                          title="Open this shared project in a separate PhotoTrack window without merging into your current project"
+                        >
+                          Open in New Window
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          disabled={busy}
+                          onClick={() => void share(target, true)}
+                          title="Merge this shared file into the current window's project"
+                        >
+                          Merge here
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <button type="button" className="btn btn-sm btn-primary" disabled={busy} onClick={() => void share(target, true)}>
+                          Join
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          disabled={busy}
+                          onClick={() => void openInNewWin(target)}
+                          title="Open in a separate window"
+                        >
+                          New Window
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </li>
               );
             })}

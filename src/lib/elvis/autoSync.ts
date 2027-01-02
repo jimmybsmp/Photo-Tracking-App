@@ -5,6 +5,9 @@ import { importImageBytes } from '@/lib/images';
 import { currentUserName, stampNow } from '@/lib/identity';
 import { emptySummary, summaryChanged, type DeltaFile, type MergeSummary } from '@/lib/delta';
 import { packDelta, unpackDelta } from '@/lib/projectFiles';
+import { saveRestorePoint } from '@/lib/snapshots';
+import { toast } from '@/lib/toast';
+import { undo } from '@/state/history';
 import { useTrackerStore } from '@/state/useTrackerStore';
 import {
   effectiveElvisAsset,
@@ -475,16 +478,49 @@ async function syncSharedFile(bridge: DesktopBridge, config: ElvisConfig, path: 
   const allDataCopies = [...data.copies, ...relayData.copies];
   const allPhotoCopies = [...photos.copies, ...relayPhotos.copies];
 
-  // Merge into the project as it is at this moment, never a stale snapshot.
+  // Merge data AND photos into the live document in ONE atomic step so a single ⌘Z undoes both.
+  const preMergeDoc = useStore.getState().doc;
+  let mergedDoc = preMergeDoc;
+  let changedRemote = false;
+
   if (allDataCopies.length) {
-    const merged = mergeShared(useStore.getState().doc, allDataCopies);
-    if (summaryChanged(merged.summary)) applyRemote(merged.doc);
+    const merged = mergeShared(mergedDoc, allDataCopies);
+    if (summaryChanged(merged.summary)) {
+      mergedDoc = merged.doc;
+      changedRemote = true;
+    }
     outcome.summary = merged.summary;
   }
   if (allPhotoCopies.length) {
-    const merged = mergePhotos(useStore.getState().doc, allPhotoCopies);
-    if (merged.added) applyRemote(merged.doc);
+    const merged = mergePhotos(mergedDoc, allPhotoCopies);
+    if (merged.added) {
+      mergedDoc = merged.doc;
+      changedRemote = true;
+    }
     outcome.photosAdded = merged.added;
+  }
+
+  if (changedRemote) {
+    const bigShift = outcome.summary.rowsAdded >= 5 || outcome.summary.rowsDeleted >= 5;
+    if (preMergeDoc.rowIds.length > 0 && bigShift) {
+      const fileName = path.split('/').pop() || path;
+      const parts: string[] = [];
+      if (outcome.summary.rowsAdded) parts.push(`+${outcome.summary.rowsAdded}`);
+      if (outcome.summary.rowsDeleted) parts.push(`-${outcome.summary.rowsDeleted}`);
+      await saveRestorePoint(preMergeDoc, {
+        label: `Before Elvis sync ${fileName} (${parts.join(', ')} shots)`,
+        kind: 'elvis-sync',
+      });
+    }
+    applyRemote(mergedDoc);
+    if (preMergeDoc.rowIds.length > 0 && outcome.summary.rowsAdded >= 10) {
+      toast(
+        `Elvis sync merged ${outcome.summary.rowsAdded} new shots`,
+        'info',
+        10000,
+        { label: 'Undo', onClick: () => undo() },
+      );
+    }
   }
 
   if (!stillThisProject()) return outcome;
@@ -813,7 +849,14 @@ export async function importOpticPlanFromElvis(
     const text = new TextDecoder().decode(downloadedFile.bytes);
     const pkg = parseOpticPlanPayload(text);
     const store = useTrackerStore.getState();
-    const { doc, summary } = await mergeOpticPlanPackage(store.doc, pkg);
+    const localDoc = store.doc;
+    const { doc, summary } = await mergeOpticPlanPackage(localDoc, pkg);
+    if (localDoc.rowIds.length > 0 && (summary.rowsAdded > 0 || summary.rowsUpdated > 0)) {
+      await saveRestorePoint(localDoc, {
+        label: `Before Elvis OpticPlan import (+${summary.rowsAdded} shots)`,
+        kind: 'opticplan-import',
+      });
+    }
     store.applyMergedDoc(doc);
     return { ok: true, summary };
   } catch (err) {
@@ -822,11 +865,54 @@ export async function importOpticPlanFromElvis(
 }
 
 /**
+ * Peek at an existing shared `.ptdelta` file in Elvis before joining/sharing,
+ * so the UI can warn loudly when two different shoots are about to be merged.
+ */
+export async function inspectSharedFile(
+  path: string,
+): Promise<{ exists: boolean; rowCount: number; eventName: string; newRowCount: number } | null> {
+  const bridge = desktop();
+  const { config } = useSyncStore.getState();
+  if (!bridge || !isConfigured(config)) return null;
+  const trimmed = path.trim();
+  if (trackingPathProblem(trimmed)) return null;
+  const data = await readAll(bridge, config, trimmed);
+  if ('error' in data || data.copies.length === 0) {
+    return { exists: false, rowCount: 0, eventName: '', newRowCount: 0 };
+  }
+  const localDoc = useStore.getState().doc;
+  const combined = mergeShared(localDoc, data.copies);
+  const remoteRows = new Set<string>();
+  let eventName = '';
+  for (const c of data.copies) {
+    for (const id of Object.keys(c.rows)) remoteRows.add(id);
+    if (!eventName && c.header?.event?.trim()) eventName = c.header.event.trim();
+  }
+  return {
+    exists: true,
+    rowCount: remoteRows.size,
+    eventName,
+    newRowCount: combined.summary.rowsAdded,
+  };
+}
+
+/**
  * Share this project through the file at `path` — or join the project
  * already there: if the file exists, everything in it merges into this one.
+ * Always captures a Restore Point first when local shots are present so an
+ * accidental cross-project sync can be undone in one click.
  */
 export async function shareProject(path: string): Promise<void> {
-  useTrackerStore.getState().setElvisFile(path.trim());
+  const trimmed = path.trim();
+  const localDoc = useTrackerStore.getState().doc;
+  if (localDoc.rowIds.length > 0 && localDoc.elvisFile.trim() !== trimmed) {
+    const fileName = trimmed.split('/').pop() || trimmed;
+    await saveRestorePoint(localDoc, {
+      label: `Before connecting to ${fileName}`,
+      kind: 'elvis-join',
+    });
+  }
+  useTrackerStore.getState().setElvisFile(trimmed);
   await syncNow();
 }
 
@@ -867,7 +953,8 @@ function restartTimer() {
 
 /** Start background sync for the app's lifetime. Returns a stop function. */
 export function startAutoSync(): () => void {
-  if (!desktop()) return () => undefined;
+  const bridge = desktop();
+  if (!bridge) return () => undefined;
 
   const unsubscribe = useTrackerStore.subscribe((state, prev) => {
     if (applyingRemote || state.revision === prev.revision || state.doc === prev.doc) return;
@@ -883,12 +970,31 @@ export function startAutoSync(): () => void {
     editTimer = setTimeout(() => void syncNow(), EDIT_DEBOUNCE_MS);
   });
 
+  const offConfig = bridge.onElvisConfigChanged?.((raw) => {
+    const config = normalizeElvisConfig(raw);
+    useSyncStore.setState({ config, loaded: true });
+    if (useSyncStore.getState().status !== 'syncing') {
+      useSyncStore.setState({ status: restingStatus(), lastError: null });
+    }
+    restartTimer();
+  });
+
+  const joinPath =
+    typeof window !== 'undefined' && window.location?.search
+      ? new URLSearchParams(window.location.search).get('joinElvis')?.trim() || ''
+      : '';
+
   void loadElvisConfig().then((config) => {
-    if (config.enabled && hasWork(useTrackerStore.getState().doc)) void syncNow();
+    if (joinPath && isConfigured(config)) {
+      void shareProject(joinPath);
+    } else if (config.enabled && hasWork(useTrackerStore.getState().doc)) {
+      void syncNow();
+    }
   });
 
   return () => {
     unsubscribe();
+    offConfig?.();
     if (timer) clearInterval(timer);
     if (editTimer) clearTimeout(editTimer);
   };

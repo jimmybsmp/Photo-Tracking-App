@@ -4,7 +4,7 @@ import { redo, startHistory, undo } from '@/state/history';
 import { activeSides, applicableStages, layoutSlots } from '@/state/selectors';
 import { propertyList } from '@/state/properties';
 import { useUiStore } from '@/state/ui';
-import { clearRecovery, readRecovery, writeRecovery } from '@/lib/autosave';
+import { clearRecovery, isFreshWindow, readRecovery, writeRecovery } from '@/lib/autosave';
 import { debounce } from '@/lib/debounce';
 import { desktop } from '@/lib/desktop';
 import { getIdentity } from '@/lib/identity';
@@ -38,6 +38,8 @@ import { QcMarkupModal } from '@/components/modals/QcMarkupModal';
 import { ImportPhotosModal } from '@/components/modals/ImportPhotosModal';
 import { ShotReviewModal } from '@/components/modals/ShotReviewModal';
 import { RenumberSlotsModal } from '@/components/modals/RenumberSlotsModal';
+import { RestorePointsModal } from '@/components/modals/RestorePointsModal';
+import { BulkCleanupModal } from '@/components/modals/BulkCleanupModal';
 import { ExecutiveNotificationsHost } from '@/components/shell/ExecutiveNotifications';
 
 const STANDARD_VIEW_SHORTCUTS: ViewMode[] = ['layout', 'overview'];
@@ -70,6 +72,10 @@ export default function App() {
   const pendingPhotoImport = useUiStore((s) => s.pendingPhotoImport);
   const renumberTarget = useUiStore((s) => s.renumberTarget);
   const closeRenumber = useUiStore((s) => s.closeRenumber);
+  const restorePointsOpen = useUiStore((s) => s.restorePointsOpen);
+  const closeRestorePoints = useUiStore((s) => s.closeRestorePoints);
+  const bulkCleanupOpen = useUiStore((s) => s.bulkCleanupOpen);
+  const closeBulkCleanup = useUiStore((s) => s.closeBulkCleanup);
   const renumberProp = renumberTarget ? docProperties[renumberTarget.side] : undefined;
 
   const modalOpen =
@@ -77,6 +83,8 @@ export default function App() {
     identityOpen ||
     shortcutsOpen ||
     propertiesOpen ||
+    restorePointsOpen ||
+    bulkCleanupOpen ||
     Boolean(fullScreenTarget) ||
     Boolean(qcMarkupTarget) ||
     Boolean(notifyExecTarget) ||
@@ -132,6 +140,7 @@ export default function App() {
   useEffect(() => {
     if (booted.current) return;
     booted.current = true;
+    if (isFreshWindow()) return;
     void (async () => {
       const recovered = await readRecovery();
       if (!recovered || recovered.doc.rowIds.length === 0) return;
@@ -446,6 +455,19 @@ export default function App() {
       {qcMarkupTarget && <QcMarkupModal />}
       <ImportPhotosModal />
       {propertiesOpen && <PropertiesDialog onClose={closeProperties} />}
+      {restorePointsOpen && (
+        <RestorePointsModal
+          onClose={closeRestorePoints}
+          onOpenBulkCleanup={() => useUiStore.getState().openBulkCleanup()}
+        />
+      )}
+      {bulkCleanupOpen && (
+        <BulkCleanupModal
+          onClose={closeBulkCleanup}
+          onOpenRestorePoints={() => useUiStore.getState().openRestorePoints()}
+          onOpenProperties={() => useUiStore.getState().openProperties()}
+        />
+      )}
       {renumberTarget && renumberProp && (
         <RenumberSlotsModal
           prop={renumberProp}

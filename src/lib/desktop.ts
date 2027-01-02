@@ -44,6 +44,11 @@ export interface OpenResult {
 export interface DesktopBridge {
   platform: string;
 
+  /** Open a new independent project window (optionally pre-joining an Elvis shared `.ptdelta` file). */
+  newWindow?(options?: { joinElvis?: string }): Promise<{ ok: boolean }>;
+  /** Pick a `.phototrack` file and open it in a separate window. */
+  openInNewWindow?(): Promise<{ ok: boolean; path?: string; canceled?: boolean }>;
+
   /** Save the open project. `forceDialog` is Save As. */
   save(bytes: Uint8Array, suggestedName: string, forceDialog?: boolean): Promise<SaveResult>;
   /** Open a project file picker; resolves with its bytes. */
@@ -70,6 +75,7 @@ export interface DesktopBridge {
   onRedo(fn: () => void): () => void;
   onFileOpened(fn: (bytes: Uint8Array, path: string) => void): () => void;
   onPathChanged(fn: (path: string) => void): () => void;
+  onElvisConfigChanged?(fn: (config: unknown) => void): () => void;
 
   /**
    * WoodWing Elvis sync — desktop-only, because the request has to come from

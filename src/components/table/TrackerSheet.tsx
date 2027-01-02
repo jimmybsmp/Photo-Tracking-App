@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState, type CSSProperties } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { useTrackerStore } from '@/state/useTrackerStore';
 import { useUiStore } from '@/state/ui';
 import { useShallow } from 'zustand/react/shallow';
@@ -20,6 +20,7 @@ import {
   type ShotRow,
 } from '@/state/schema';
 import { FilterBar } from '@/components/shell/FilterBar';
+import { BatchBar } from '@/components/grid/BatchBar';
 import { useProperties } from '@/components/ui/hooks';
 import { useFileImport } from '@/components/grid/useFileImport';
 import { pct } from '@/lib/format';
@@ -70,6 +71,10 @@ export function TrackerSheet() {
   const header = useTrackerStore(useShallow((s) => s.doc.header));
   const setHeader = useTrackerStore((s) => s.setHeader);
   const openRow = useTrackerStore((s) => s.openRow);
+  const selectedRowIds = useTrackerStore(useShallow((s) => s.selectedRowIds));
+  const selectRows = useTrackerStore((s) => s.select);
+  const toggleSelect = useTrackerStore((s) => s.toggleSelect);
+  const clearSelection = useTrackerStore((s) => s.clearSelection);
   const properties = useProperties();
   const { duplicateAndPickPhoto } = useFileImport();
 
@@ -79,6 +84,8 @@ export function TrackerSheet() {
   const [collapsedSlots, setCollapsedSlots] = useState<Record<string, boolean>>({});
   const [milestoneFilter, setMilestoneFilter] = useState<MilestoneId | 'all'>('all');
   const [sort, setSort] = useState<{ key: SortKey; asc: boolean }>({ key: 'order', asc: true });
+  const lastSelectedRef = useRef<string | null>(null);
+  const selectedSet = useMemo(() => new Set(selectedRowIds), [selectedRowIds]);
 
   const switchTab = (tab: string) => {
     clearPinnedRows();
@@ -313,6 +320,54 @@ export function TrackerSheet() {
     setCollapsedSlots((prev) => ({ ...prev, [posKey]: !prev[posKey] }));
   };
 
+  // Exact visual row order so Shift+Click range select matches what the user sees on screen.
+  const orderedVisible = useMemo(() => {
+    if (focusedProp && groupBySlot) {
+      return slotGroups.flatMap((slot) => {
+        const slotKey = slot.position || '__unplaced__';
+        const altsHidden = collapseAllAlts || Boolean(collapsedSlots[slotKey]);
+        return altsHidden ? slot.mains : [...slot.mains, ...slot.alts];
+      });
+    }
+    return visible;
+  }, [focusedProp, groupBySlot, slotGroups, collapseAllAlts, collapsedSlots, visible]);
+
+  const allVisibleSelected =
+    orderedVisible.length > 0 && orderedVisible.every((id) => selectedSet.has(id));
+
+  const handleToggleAllVisible = () => {
+    if (allVisibleSelected) clearSelection();
+    else selectRows(orderedVisible);
+  };
+
+  const handleToggleRowSelect = (rowId: string, shiftKey: boolean) => {
+    if (shiftKey && lastSelectedRef.current && lastSelectedRef.current !== rowId) {
+      const a = orderedVisible.indexOf(lastSelectedRef.current);
+      const b = orderedVisible.indexOf(rowId);
+      if (a >= 0 && b >= 0) {
+        const [lo, hi] = a < b ? [a, b] : [b, a];
+        const merged = new Set(selectedRowIds);
+        for (let i = lo; i <= hi; i++) merged.add(orderedVisible[i]);
+        selectRows([...merged]);
+        lastSelectedRef.current = rowId;
+        return;
+      }
+    }
+    toggleSelect(rowId);
+    lastSelectedRef.current = rowId;
+  };
+
+  const toggleSlotSelection = (slotRowIds: string[]) => {
+    if (slotRowIds.length === 0) return;
+    const allIn = slotRowIds.every((id) => selectedSet.has(id));
+    if (allIn) {
+      const remove = new Set(slotRowIds);
+      selectRows(selectedRowIds.filter((id) => !remove.has(id)));
+    } else {
+      selectRows([...new Set([...selectedRowIds, ...slotRowIds])]);
+    }
+  };
+
   const posLabelSingular = focusedProp
     ? focusedProp.positionLabel.replace(/\s*#$/, '')
     : positionHeading(properties);
@@ -322,6 +377,16 @@ export function TrackerSheet() {
   return (
     <div className="view-col">
       <FilterBar shown={visible.length} total={rowIds.length}>
+        {rowIds.length > 0 && (
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            onClick={() => useUiStore.getState().openBulkCleanup()}
+            title="Bulk remove shots by import wave, property, unplaced status, or shot # prefix"
+          >
+            Bulk Clean Up…
+          </button>
+        )}
         {focusedProp && (
           <button
             type="button"
@@ -541,7 +606,16 @@ export function TrackerSheet() {
           <table className="sheet-table">
             <thead>
               <tr>
-                <th className="col-check sticky-col sticky-col-1 no-print" />
+                <th className="col-check sticky-col sticky-col-1 no-print center">
+                  <input
+                    type="checkbox"
+                    checked={allVisibleSelected}
+                    disabled={orderedVisible.length === 0}
+                    onChange={handleToggleAllVisible}
+                    title={allVisibleSelected ? 'Deselect all visible shots' : `Select all ${orderedVisible.length} visible shots`}
+                    aria-label="Select all visible shots"
+                  />
+                </th>
                 <th className="col-drag sticky-col sticky-col-2 no-print" />
                 {doc.sheet.showThumbnails && (
                   <th className="col-photo sticky-col sticky-col-3">Photo</th>
@@ -579,6 +653,8 @@ export function TrackerSheet() {
                     const isUnplaced = !slot.position;
                     const altsHidden = collapseAllAlts || Boolean(collapsedSlots[slotKey]);
                     const primaryMainRow = slot.mains[0] ? doc.rows[slot.mains[0]] : null;
+                    const slotIds = [...slot.mains, ...slot.alts];
+                    const allSlotSelected = slotIds.length > 0 && slotIds.every((id) => selectedSet.has(id));
 
                     return (
                       <Fragment key={slotKey}>
@@ -613,6 +689,16 @@ export function TrackerSheet() {
                                 )}
                               </div>
                               <div className="slot-group-actions no-print">
+                                {slotIds.length > 0 && (
+                                  <button
+                                    type="button"
+                                    className={`btn btn-sm slot-bar-btn ${allSlotSelected ? 'btn-primary' : 'btn-ghost'}`}
+                                    onClick={() => toggleSlotSelection(slotIds)}
+                                    title={`Select or deselect all ${slotIds.length} shot(s) in this slot`}
+                                  >
+                                    {allSlotSelected ? `✓ Selected (${slotIds.length})` : `Select slot (${slotIds.length})`}
+                                  </button>
+                                )}
                                 {(primaryMainRow || slot.alts[0]) && (
                                   <button
                                     type="button"
@@ -657,6 +743,7 @@ export function TrackerSheet() {
                             roleVariant={isUnplaced ? 'unplaced' : 'main'}
                             slotOptions={slotOptions}
                             onJumpToProperty={handleJumpToProperty}
+                            onToggleSelect={handleToggleRowSelect}
                           />
                         ))}
 
@@ -672,6 +759,7 @@ export function TrackerSheet() {
                               connectedMainRow={primaryMainRow}
                               slotOptions={slotOptions}
                               onJumpToProperty={handleJumpToProperty}
+                              onToggleSelect={handleToggleRowSelect}
                             />
                           ))}
                       </Fragment>
@@ -696,6 +784,7 @@ export function TrackerSheet() {
                       roleVariant={variant}
                       slotOptions={slotOptions}
                       onJumpToProperty={handleJumpToProperty}
+                      onToggleSelect={handleToggleRowSelect}
                     />
                   );
                 });
@@ -711,6 +800,12 @@ export function TrackerSheet() {
           )}
         </div>
       </div>
+
+      <BatchBar
+        activeProp={focusedProp}
+        visibleIds={orderedVisible}
+        onOpenCleanup={() => useUiStore.getState().openBulkCleanup()}
+      />
     </div>
   );
 }

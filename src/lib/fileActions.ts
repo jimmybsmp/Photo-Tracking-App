@@ -1,4 +1,5 @@
 import { useTrackerStore } from '@/state/useTrackerStore';
+import { undo } from '@/state/history';
 import { buildDelta, mergeDelta } from './delta';
 import { getLastDeltaExportAt, setLastDeltaExportAt } from './deltaCursor';
 import { desktop } from './desktop';
@@ -11,6 +12,7 @@ import {
   type OpticPlanImportSummary,
 } from './opticplanImport';
 import { openDelta, openProject, saveDelta, saveProject, suggestedFileName } from './projectFiles';
+import { saveRestorePoint } from './snapshots';
 import { toast } from './toast';
 
 /**
@@ -37,6 +39,29 @@ export async function openProjectAction() {
     store().setDoc(result.doc, result.path);
     toast(`Opened ${result.path ? result.path.split('/').pop() : 'project'}`, 'good');
   }
+}
+
+export async function newWindowAction(options?: { joinElvis?: string }) {
+  const bridge = desktop();
+  if (bridge?.newWindow) {
+    await bridge.newWindow(options);
+    return;
+  }
+  if (typeof window !== 'undefined') {
+    const url = new URL(window.location.href);
+    url.searchParams.set('fresh', '1');
+    url.searchParams.set('win', String(Date.now()));
+    window.open(url.toString(), '_blank');
+  }
+}
+
+export async function openInNewWindowAction() {
+  const bridge = desktop();
+  if (bridge?.openInNewWindow) {
+    await bridge.openInNewWindow();
+    return;
+  }
+  await newWindowAction();
 }
 
 export async function saveAction(forceDialog = false) {
@@ -97,13 +122,43 @@ export async function exportDeltaAction() {
 export async function importDeltaAction() {
   const delta = await openDelta();
   if (!delta) return;
-  const { doc, summary } = mergeDelta(store().doc, delta);
+  const localDoc = store().doc;
+  const { doc, summary } = mergeDelta(localDoc, delta);
+
+  const incomingEvent = delta.header?.event?.trim() || '';
+  const localEvent = localDoc.header.event.trim();
+  const differentShoot =
+    Boolean(incomingEvent && localEvent) && incomingEvent.toLowerCase() !== localEvent.toLowerCase();
+
+  if (localDoc.rowIds.length > 0 && (summary.rowsAdded >= 10 || (differentShoot && summary.rowsAdded > 0))) {
+    const shootNote = differentShoot
+      ? `\n\nWarning: this file is from “${incomingEvent}”, while your open project is “${localEvent}”.`
+      : '';
+    const ok = confirm(
+      `Merge this .ptdelta file into your open project (${localDoc.rowIds.length} shots)?\n\n` +
+        `It will add ${summary.rowsAdded} new shot(s)` +
+        (summary.rowsUpdated ? `, update ${summary.rowsUpdated}` : '') +
+        (summary.rowsDeleted ? `, delete ${summary.rowsDeleted}` : '') +
+        `.${shootNote}\n\n` +
+        `A Restore Point will be saved automatically before merging so you can undo anytime.`,
+    );
+    if (!ok) return;
+  }
+
+  if (localDoc.rowIds.length > 0) {
+    const label = incomingEvent
+      ? `Before importing ${incomingEvent}.ptdelta (+${summary.rowsAdded} shots)`
+      : `Before importing .ptdelta (+${summary.rowsAdded} shots)`;
+    await saveRestorePoint(localDoc, { label, kind: 'delta-import' });
+  }
+
   store().applyMergedDoc(doc);
   toast(
     `Merged: ${summary.rowsAdded} new, ${summary.rowsUpdated} updated, ${summary.rowsDeleted} deleted` +
       (summary.commentsChanged ? `, ${summary.commentsChanged} comment(s)` : ''),
     'good',
-    6000,
+    9000,
+    { label: 'Undo', onClick: () => undo() },
   );
 }
 
@@ -121,9 +176,16 @@ export function formatOpticPlanSummary(summary: OpticPlanImportSummary): string 
 export async function importOpticPlanTextAction(rawText: string): Promise<OpticPlanImportSummary | null> {
   try {
     const pkg = parseOpticPlanPayload(rawText);
-    const { doc, summary } = await mergeOpticPlanPackage(store().doc, pkg);
+    const localDoc = store().doc;
+    const { doc, summary } = await mergeOpticPlanPackage(localDoc, pkg);
+    if (localDoc.rowIds.length > 0 && (summary.rowsAdded > 0 || summary.rowsUpdated > 0)) {
+      await saveRestorePoint(localDoc, {
+        label: `Before OpticPlan import (+${summary.rowsAdded} shots)`,
+        kind: 'opticplan-import',
+      });
+    }
     store().applyMergedDoc(doc);
-    toast(formatOpticPlanSummary(summary), 'good', 6000);
+    toast(formatOpticPlanSummary(summary), 'good', 8000, { label: 'Undo', onClick: () => undo() });
     if (summary.rowsAdded > 0 && store().view === 'overview') {
       store().setView('layout');
     }

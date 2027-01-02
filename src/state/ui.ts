@@ -72,6 +72,14 @@ interface UiStore {
   renumberTarget: RenumberTarget | null;
   openRenumber: (target: RenumberTarget) => void;
   closeRenumber: () => void;
+  /** Open the persistent Restore Points & Sync Undo modal. */
+  restorePointsOpen: boolean;
+  openRestorePoints: () => void;
+  closeRestorePoints: () => void;
+  /** Open the Bulk Clean Up Shots modal (wipe by import wave, property, unplaced, or search). */
+  bulkCleanupOpen: boolean;
+  openBulkCleanup: () => void;
+  closeBulkCleanup: () => void;
 }
 
 export const useUiStore = create<UiStore>((set, get) => ({
@@ -137,4 +145,10 @@ export const useUiStore = create<UiStore>((set, get) => ({
   renumberTarget: null,
   openRenumber: (target) => set({ renumberTarget: target }),
   closeRenumber: () => set({ renumberTarget: null }),
+  restorePointsOpen: false,
+  openRestorePoints: () => set({ restorePointsOpen: true }),
+  closeRestorePoints: () => set({ restorePointsOpen: false }),
+  bulkCleanupOpen: false,
+  openBulkCleanup: () => set({ bulkCleanupOpen: true }),
+  closeBulkCleanup: () => set({ bulkCleanupOpen: false }),
 }));

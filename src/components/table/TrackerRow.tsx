@@ -53,6 +53,8 @@ interface TrackerRowProps {
   slotOptions?: SlotOption[];
   /** Switch the Sheet's active property tab when clicking a Cross-Property ("Also On") badge. */
   onJumpToProperty?: (propId: string, rowId: string) => void;
+  /** Optional range-aware selection toggle (supports Shift+Click range select in Sheet). */
+  onToggleSelect?: (rowId: string, shiftKey: boolean) => void;
 }
 
 const STAGE_PILL_SHORT: Record<PipelineStage, string> = {
@@ -83,6 +85,7 @@ function TrackerRowImpl({
   connectedMainRow = null,
   slotOptions = [],
   onJumpToProperty,
+  onToggleSelect,
 }: TrackerRowProps) {
   const row = useTrackerStore((s) => s.doc.rows[rowId]);
   const thumbHash = row ? effectiveImageHash(row, focusedProp?.id) : null;
@@ -202,7 +205,19 @@ function TrackerRowImpl({
       }}
     >
       <td className="col-check sticky-col sticky-col-1 no-print center">
-        <input type="checkbox" checked={selected} onChange={() => toggleSelect(rowId)} />
+        <input
+          type="checkbox"
+          checked={selected}
+          onChange={() => {
+            if (!onToggleSelect) toggleSelect(rowId);
+          }}
+          onClick={(e) => {
+            if (onToggleSelect) {
+              onToggleSelect(rowId, e.shiftKey);
+            }
+          }}
+          title="Select shot (Shift+Click for a range)"
+        />
       </td>
       <td
         className="col-drag sticky-col sticky-col-2 no-print center drag-handle"

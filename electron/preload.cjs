@@ -20,7 +20,9 @@ function on(channel, listener) {
 contextBridge.exposeInMainWorld('phototrack', {
   platform: process.platform,
 
-  /* project files (binary — a .phototrack is a zip) */
+  /* multi-window / project files (binary — a .phototrack is a zip) */
+  newWindow: (options) => ipcRenderer.invoke('window:new', options),
+  openInNewWindow: () => ipcRenderer.invoke('window:openInNew'),
   save: (bytes, suggestedName, forceDialog) =>
     ipcRenderer.invoke('project:save', bytes, suggestedName, Boolean(forceDialog)),
   openProject: () => ipcRenderer.invoke('project:openDialog'),
@@ -45,6 +47,7 @@ contextBridge.exposeInMainWorld('phototrack', {
   onRedo: (fn) => on('menu:redo', fn),
   onFileOpened: (fn) => on('file:opened', fn),
   onPathChanged: (fn) => on('file:pathChanged', fn),
+  onElvisConfigChanged: (fn) => on('elvis:configChanged', fn),
 
   /* WoodWing Elvis sync — see electron/main.cjs for why this runs here */
   elvisGetConfig: () => ipcRenderer.invoke('elvis:getConfig'),

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
   Columns2,
+  History,
   ImagePlus,
   Keyboard,
   LayoutDashboard,
@@ -21,6 +22,8 @@ import {
   importDeltaAction,
   importOpticPlanFileAction,
   newProjectAction,
+  newWindowAction,
+  openInNewWindowAction,
   openProjectAction,
   printAction,
   saveAction,
@@ -251,6 +254,13 @@ export function TopBar({
         <button className="icon-btn" onClick={redo} disabled={!canRedo} title={`Redo (⇧${MOD}Z)`}>
           <Redo2 size={14} />
         </button>
+        <button
+          className="icon-btn"
+          onClick={() => useUiStore.getState().openRestorePoints()}
+          title="Restore Points & Undo Sync…"
+        >
+          <History size={14} />
+        </button>
         <button className="icon-btn" onClick={onOpenShortcuts} title="Keyboard shortcuts (?)">
           <Keyboard size={14} />
         </button>
@@ -302,14 +312,20 @@ function FileMenu({ dlStatus, onDownload }: { dlStatus: string | null; onDownloa
       {open && (
         <div className="menu-panel">
           {item('New project', newProjectAction)}
+          {item('New window', () => newWindowAction(), '⇧⌘N')}
+          <div className="menu-sep" />
           {item('Open…', openProjectAction, '⌘O')}
+          {item('Open in new window…', openInNewWindowAction, '⇧⌘O')}
+          <div className="menu-sep" />
           {item('Save', () => saveAction(false), '⌘S')}
           {item('Save as…', () => saveAction(true), '⇧⌘S')}
           <div className="menu-sep" />
+          {item('Restore Points / Undo Sync…', () => useUiStore.getState().openRestorePoints())}
+          {item('Bulk Clean Up Shots…', () => useUiStore.getState().openBulkCleanup())}
+          {item('Properties (Add / Hide / Delete)…', () => useUiStore.getState().openProperties())}
+          <div className="menu-sep" />
           {item('Import OpticPlan layout (.json)…', importOpticPlanFileAction, 'OpticPlan')}
           {item('Export status for OpticPlan (.json)…', exportOpticPlanStatusAction)}
-          <div className="menu-sep" />
-          {item('Properties…', () => useUiStore.getState().openProperties())}
           <div className="menu-sep" />
           {item('Export changes for another unit…', exportDeltaAction)}
           {item('Import changes from another unit…', importDeltaAction)}

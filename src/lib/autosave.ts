@@ -24,7 +24,34 @@ const DB_NAME = 'phototrack-recovery';
 const DB_VERSION = 1;
 const DOC_STORE = 'doc';
 const ASSET_STORE = 'assets';
-const DOC_KEY = 'current';
+const DEFAULT_DOC_KEY = 'current';
+
+function getWindowParam(name: string): string | null {
+  try {
+    if (typeof window === 'undefined' || !window.location?.search) return null;
+    return new URLSearchParams(window.location.search).get(name);
+  } catch {
+    return null;
+  }
+}
+
+/** Per-window recovery slot so two open windows never clobber each other's autosave. */
+function recoveryKey(): string {
+  const win = getWindowParam('win');
+  if (!win || win === '1') return DEFAULT_DOC_KEY;
+  return `window-${win}`;
+}
+
+/** True when this window was explicitly opened as a fresh secondary window (New Window / Open in New Window / Join in New Window). */
+export function isFreshWindow(): boolean {
+  return getWindowParam('fresh') === '1' || Boolean(getWindowParam('joinElvis'));
+}
+
+/** Elvis shared `.ptdelta` path passed when spawning a fresh window directly from "Open in New Window". */
+export function initialJoinElvisPath(): string | null {
+  const p = getWindowParam('joinElvis')?.trim();
+  return p || null;
+}
 
 type AssetManifest = Record<string, Omit<AssetMeta, 'thumbUrl' | 'reviewUrl'>>;
 
@@ -98,7 +125,7 @@ export async function writeRecovery(doc: TrackerDocument): Promise<void> {
     const tx = db.transaction([DOC_STORE, ASSET_STORE], 'readwrite');
     for (const asset of fresh) tx.objectStore(ASSET_STORE).put(asset, asset.hash);
     const stored: StoredDoc = { savedAt: Date.now(), doc: { ...doc, assets: manifest } };
-    tx.objectStore(DOC_STORE).put(stored, DOC_KEY);
+    tx.objectStore(DOC_STORE).put(stored, recoveryKey());
     await done(tx);
     for (const asset of fresh) known.add(asset.hash);
   } catch {
@@ -109,7 +136,7 @@ export async function writeRecovery(doc: TrackerDocument): Promise<void> {
 export async function readRecovery(): Promise<{ doc: TrackerDocument; savedAt: number } | null> {
   try {
     const db = await openDb();
-    const stored = (await request(db.transaction(DOC_STORE, 'readonly').objectStore(DOC_STORE).get(DOC_KEY))) as
+    const stored = (await request(db.transaction(DOC_STORE, 'readonly').objectStore(DOC_STORE).get(recoveryKey()))) as
       | StoredDoc
       | undefined;
     if (stored?.doc) {
@@ -127,7 +154,7 @@ export async function readRecovery(): Promise<{ doc: TrackerDocument; savedAt: n
 
   // Version 0.1 kept the desktop app's recovery copy as a zip on disk.
   const bridge = desktop();
-  if (bridge) {
+  if (bridge && recoveryKey() === DEFAULT_DOC_KEY) {
     try {
       const result = await bridge.readRecovery();
       if (result.ok && result.bytes) return { doc: unpackDocument(result.bytes), savedAt: 0 };
@@ -139,19 +166,28 @@ export async function readRecovery(): Promise<{ doc: TrackerDocument; savedAt: n
 }
 
 export async function clearRecovery(): Promise<void> {
+  const key = recoveryKey();
   try {
     const db = await openDb();
-    const tx = db.transaction([DOC_STORE, ASSET_STORE], 'readwrite');
-    tx.objectStore(DOC_STORE).clear();
-    tx.objectStore(ASSET_STORE).clear();
+    const tx = db.transaction([DOC_STORE], 'readwrite');
+    tx.objectStore(DOC_STORE).delete(key);
     await done(tx);
-    storedAssets = new Set();
+    // Only clear shared asset store if no other open window holds a recovery doc
+    const remainingKeys = await request(db.transaction(DOC_STORE, 'readonly').objectStore(DOC_STORE).getAllKeys());
+    if (remainingKeys.length === 0) {
+      const clearTx = db.transaction([ASSET_STORE], 'readwrite');
+      clearTx.objectStore(ASSET_STORE).clear();
+      await done(clearTx);
+      storedAssets = new Set();
+    }
   } catch {
     // ignored
   }
-  try {
-    await desktop()?.clearRecovery();
-  } catch {
-    // ignored
+  if (key === DEFAULT_DOC_KEY) {
+    try {
+      await desktop()?.clearRecovery();
+    } catch {
+      // ignored
+    }
   }
 }

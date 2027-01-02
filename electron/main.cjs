@@ -3,22 +3,13 @@
 /**
  * Electron main process.
  *
- * Everything here is something a page in a browser cannot do: a real menu
- * bar with system shortcuts, Save that writes back to the file you opened, a
- * Save As dialog, PDF written straight to a chosen path, an autosave on disk
- * that survives a crash, and — the reason any of this runs as a desktop app
- * at all — WoodWing Elvis requests, which have to originate here to get past
- * both the renderer's opaque `file://` origin and CORS on a real DAM server.
- *
- * The renderer never touches Node. Everything crosses the preload bridge as
- * plain values (strings, or `Uint8Array` for the zip-based project and delta
- * files), and the window stays sandboxed with context isolation on.
+ * Supports multiple independent project windows at the same time — each window
+ * tracks its own open `.phototrack` file path, unsaved-changes flag, and title,
+ * while sharing one encrypted WoodWing Elvis client so all open projects reuse
+ * the same Elvis session.
  *
  * Targets Electron 22 — the last major version with a macOS 10.13 (High
- * Sierra) build, alongside Apple Silicon via a universal binary. Electron 22
- * is past its own security-patch window; that is an accepted tradeoff for an
- * offline, internal production tool that has to run on both. Do not bump
- * past it without checking whether 10.13 support is still required.
+ * Sierra) build, alongside Apple Silicon via a universal binary.
  */
 
 const { app, BrowserWindow, Menu, dialog, ipcMain, shell, nativeTheme, safeStorage, screen } = require('electron');
@@ -32,13 +23,12 @@ const isDev = !app.isPackaged;
 const isMac = process.platform === 'darwin';
 const DEV_SERVER = process.env.PHOTOTRACK_DEV_SERVER || 'http://localhost:5173';
 
-/** @type {BrowserWindow | null} */
-let mainWindow = null;
-
-/** Path of the project currently open, so Save can write back to it. */
-let currentPath = null;
-/** Set from the renderer; gates the "unsaved changes" prompt on quit. */
-let hasUnsavedChanges = false;
+/**
+ * Per-window metadata keyed by BrowserWindow instance.
+ * @type {Map<BrowserWindow, { id: number; currentPath: string | null; hasUnsavedChanges: boolean }>}
+ */
+const windows = new Map();
+let nextWindowId = 1;
 let quitting = false;
 
 const RECOVERY_FILE = () => path.join(app.getPath('userData'), 'recovery.phototrack');
@@ -46,15 +36,56 @@ const ELVIS_CONFIG_FILE = () => path.join(app.getPath('userData'), 'elvis-config
 const WINDOW_STATE_FILE = () => path.join(app.getPath('userData'), 'window-state.json');
 
 /* ------------------------------------------------------------------ *
- * Window
+ * Window helpers
  * ------------------------------------------------------------------ */
 
+function activeWindow() {
+  const focused = BrowserWindow.getFocusedWindow();
+  if (focused && !focused.isDestroyed()) return focused;
+  for (const win of windows.keys()) {
+    if (!win.isDestroyed()) return win;
+  }
+  return null;
+}
+
+function windowFromEvent(event) {
+  const win = BrowserWindow.fromWebContents(event.sender);
+  return win && !win.isDestroyed() ? win : activeWindow();
+}
+
+function metaOf(win) {
+  if (!win) return null;
+  return windows.get(win) ?? null;
+}
+
+function sendTo(win, channel, ...args) {
+  if (win && !win.isDestroyed()) {
+    win.webContents.send(channel, ...args);
+  }
+}
+
+function send(channel, ...args) {
+  sendTo(activeWindow(), channel, ...args);
+}
+
 /**
- * Where the window opens: where it was last left, if that is still on a
- * connected screen; otherwise as large as fits the screen it opens on (a
- * laptop screen is smaller than the 1600×980 a desk display allows).
+ * Where a new window opens:
+ * - First window: where the last window was left (if still on screen), else fit work area.
+ * - Additional windows: cascaded +28px from the currently focused window so side-by-side
+ *   projects are immediately obvious.
  */
-function initialBounds() {
+function initialBounds(cascadeFrom) {
+  if (cascadeFrom && !cascadeFrom.isDestroyed() && !cascadeFrom.isFullScreen()) {
+    const b = cascadeFrom.getNormalBounds();
+    const display = screen.getDisplayMatching(b).workArea;
+    const width = Math.min(b.width, display.width);
+    const height = Math.min(b.height, display.height);
+    let x = b.x + 28;
+    let y = b.y + 28;
+    if (x + width > display.x + display.width) x = display.x + 20;
+    if (y + height > display.y + display.height) y = display.y + 20;
+    return { x, y, width, height, maximized: false };
+  }
   try {
     const saved = JSON.parse(fsSync.readFileSync(WINDOW_STATE_FILE(), 'utf8'));
     const onScreen = screen.getAllDisplays().some(({ workArea: a }) =>
@@ -68,28 +99,32 @@ function initialBounds() {
   return { width: Math.min(1600, area.width), height: Math.min(980, area.height) };
 }
 
-function writeBounds() {
-  if (!mainWindow || mainWindow.isMinimized() || mainWindow.isFullScreen()) return;
+function writeBounds(win) {
+  if (!win || win.isDestroyed() || win.isMinimized() || win.isFullScreen()) return;
   try {
-    fsSync.writeFileSync(WINDOW_STATE_FILE(), JSON.stringify({ ...mainWindow.getNormalBounds(), maximized: mainWindow.isMaximized() }));
+    fsSync.writeFileSync(WINDOW_STATE_FILE(), JSON.stringify({ ...win.getNormalBounds(), maximized: win.isMaximized() }));
   } catch {
     /* not worth interrupting anything over */
   }
 }
 
-// Moving or resizing fires dozens of events a second; write once it settles.
 let boundsTimer = null;
-function rememberBounds() {
+function rememberBounds(win) {
   if (boundsTimer) clearTimeout(boundsTimer);
-  boundsTimer = setTimeout(writeBounds, 600);
+  boundsTimer = setTimeout(() => writeBounds(win), 600);
 }
 
-function createWindow() {
-  const bounds = initialBounds();
-  // The standard macOS title bar: the window moves by it, double-click
-  // zooms it, and the close/minimise/zoom buttons sit in their own strip
-  // instead of on top of the app's controls. The project name shows in it.
-  mainWindow = new BrowserWindow({
+/**
+ * Create a new independent PhotoTrack window.
+ * @param {{ filePath?: string; joinElvis?: string; fresh?: boolean }} [options]
+ */
+function createWindow(options = {}) {
+  const existing = activeWindow();
+  const winId = nextWindowId++;
+  const isSecondary = windows.size > 0 || Boolean(options.fresh || options.filePath || options.joinElvis);
+  const bounds = initialBounds(existing);
+
+  const win = new BrowserWindow({
     ...bounds,
     minWidth: 900,
     minHeight: 560,
@@ -103,67 +138,80 @@ function createWindow() {
       spellcheck: false,
     },
   });
-  if (bounds.maximized) mainWindow.maximize();
-  mainWindow.on('resize', rememberBounds);
-  mainWindow.on('move', rememberBounds);
-  mainWindow.on('close', writeBounds);
 
-  loadApp();
+  const meta = { id: winId, currentPath: null, hasUnsavedChanges: false };
+  windows.set(win, meta);
 
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+  if (bounds.maximized && !existing) win.maximize();
+  win.on('resize', () => rememberBounds(win));
+  win.on('move', () => rememberBounds(win));
+  win.on('close', () => writeBounds(win));
+
+  const query = { win: String(winId) };
+  if (isSecondary) query.fresh = '1';
+  if (options.joinElvis) query.joinElvis = options.joinElvis;
+
+  void loadApp(win, query);
+
+  if (options.filePath) {
+    win.webContents.once('did-finish-load', () => {
+      void loadFileIntoWindow(win, options.filePath);
+    });
+  }
+
+  win.webContents.setWindowOpenHandler(({ url }) => {
     shell.openExternal(url);
     return { action: 'deny' };
   });
 
-  mainWindow.on('close', (event) => {
-    if (quitting || !hasUnsavedChanges) return;
+  win.on('close', (event) => {
+    if (quitting || !meta.hasUnsavedChanges) return;
     event.preventDefault();
-    const choice = dialog.showMessageBoxSync(mainWindow, {
+    const label = meta.currentPath ? path.basename(meta.currentPath) : 'this project';
+    const choice = dialog.showMessageBoxSync(win, {
       type: 'warning',
       buttons: ['Save…', "Don't Save", 'Cancel'],
       defaultId: 0,
       cancelId: 2,
-      message: 'You have unsaved changes.',
-      detail: 'Save this project before closing?',
+      message: `You have unsaved changes in ${label}.`,
+      detail: 'Save this project before closing the window?',
     });
     if (choice === 2) return;
     if (choice === 1) {
-      hasUnsavedChanges = false;
-      mainWindow.close();
+      meta.hasUnsavedChanges = false;
+      win.close();
       return;
     }
-    send('menu:save');
+    sendTo(win, 'menu:save');
   });
 
-  mainWindow.on('closed', () => {
-    mainWindow = null;
+  win.on('closed', () => {
+    windows.delete(win);
   });
 
   nativeTheme.themeSource = 'dark';
+  return win;
 }
 
-async function loadApp() {
+async function loadApp(win, query = {}) {
   const built = path.join(__dirname, '..', 'dist', 'index.html');
+  const qs = new URLSearchParams(query).toString();
   if (isDev) {
     try {
-      await mainWindow.loadURL(DEV_SERVER);
+      await win.loadURL(qs ? `${DEV_SERVER}?${qs}` : DEV_SERVER);
       return;
     } catch {
       /* no dev server; fall through to the build */
     }
   }
   try {
-    await mainWindow.loadFile(built);
+    await win.loadFile(built, Object.keys(query).length > 0 ? { query } : undefined);
   } catch (error) {
     dialog.showErrorBox(
       'PhotoTrack could not start',
       `The interface was not found at:\n${built}\n\nRun \`npm run build\` first.\n\n${error}`,
     );
   }
-}
-
-function send(channel, ...args) {
-  mainWindow?.webContents.send(channel, ...args);
 }
 
 /* ------------------------------------------------------------------ *
@@ -192,7 +240,10 @@ function buildMenu() {
       label: 'File',
       submenu: [
         { label: 'New Project', accelerator: 'CmdOrCtrl+N', click: () => send('menu:new') },
-        { label: 'Open…', accelerator: 'CmdOrCtrl+O', click: () => openProjectDialog() },
+        { label: 'New Window', accelerator: 'Shift+CmdOrCtrl+N', click: () => createWindow({ fresh: true }) },
+        { type: 'separator' },
+        { label: 'Open…', accelerator: 'CmdOrCtrl+O', click: () => void openProjectDialog(undefined, activeWindow(), false) },
+        { label: 'Open in New Window…', accelerator: 'Shift+CmdOrCtrl+O', click: () => void openProjectDialog(undefined, activeWindow(), true) },
         {
           label: 'Open Recent',
           role: 'recentdocuments',
@@ -203,6 +254,8 @@ function buildMenu() {
         { label: 'Save As…', accelerator: 'Shift+CmdOrCtrl+S', click: () => send('menu:saveAs') },
         { type: 'separator' },
         { label: 'Print…', accelerator: 'CmdOrCtrl+P', click: () => send('menu:print') },
+        { type: 'separator' },
+        { role: 'close', label: 'Close Window' },
         ...(isMac ? [] : [{ type: 'separator' }, { role: 'quit' }]),
       ],
     },
@@ -242,67 +295,134 @@ function buildMenu() {
 const PROJECT_FILTERS = [{ name: 'PhotoTrack Project', extensions: ['phototrack'] }];
 const DELTA_FILTERS = [{ name: 'PhotoTrack Delta', extensions: ['ptdelta'] }];
 
-function noteOpened(filePath) {
-  currentPath = filePath;
-  app.addRecentDocument(filePath);
-  mainWindow?.setRepresentedFilename?.(filePath);
-  mainWindow?.setTitle(`PhotoTrack — ${path.basename(filePath)}`);
-  send('file:pathChanged', filePath);
+function findWindowByPath(filePath) {
+  if (!filePath) return null;
+  const resolved = path.resolve(filePath);
+  for (const [win, meta] of windows.entries()) {
+    if (!win.isDestroyed() && meta.currentPath && path.resolve(meta.currentPath) === resolved) {
+      return win;
+    }
+  }
+  return null;
 }
 
-/** Open a project by dialog, or by a path the OS handed us (double-click). */
-async function openProjectDialog(filePath) {
+function noteOpened(win, filePath) {
+  const meta = metaOf(win);
+  if (meta) meta.currentPath = filePath;
+  app.addRecentDocument(filePath);
+  if (win && !win.isDestroyed()) {
+    win.setRepresentedFilename?.(filePath);
+    win.setTitle(`PhotoTrack — ${path.basename(filePath)}`);
+    sendTo(win, 'file:pathChanged', filePath);
+  }
+}
+
+async function loadFileIntoWindow(win, filePath) {
+  try {
+    const buffer = await fs.readFile(filePath);
+    noteOpened(win, filePath);
+    sendTo(win, 'file:opened', new Uint8Array(buffer), filePath);
+    return { ok: true, path: filePath };
+  } catch (error) {
+    dialog.showErrorBox('Could not open that project', String(error));
+    return { ok: false };
+  }
+}
+
+/** Open a project by dialog, or by a path the OS handed us (double-click / Open Recent). */
+async function openProjectDialog(filePath, parentWin = activeWindow(), forceNewWindow = false) {
   let target = filePath;
   if (!target) {
-    const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
-      title: 'Open Project',
+    const dialogOptions = {
+      title: forceNewWindow ? 'Open Project in New Window' : 'Open Project',
       properties: ['openFile'],
       filters: PROJECT_FILTERS,
-    });
-    if (canceled || filePaths.length === 0) return;
+    };
+    const { canceled, filePaths } = parentWin
+      ? await dialog.showOpenDialog(parentWin, dialogOptions)
+      : await dialog.showOpenDialog(dialogOptions);
+    if (canceled || filePaths.length === 0) return { ok: false, canceled: true };
     target = filePaths[0];
+  }
+
+  // If this exact file is already open in a window, focus it rather than duplicating it.
+  const already = findWindowByPath(target);
+  if (already) {
+    if (already.isMinimized()) already.restore();
+    already.focus();
+    return { ok: true, path: target };
+  }
+
+  if (forceNewWindow || !parentWin) {
+    createWindow({ filePath: target, fresh: true });
+    return { ok: true, path: target };
+  }
+
+  // When OS hands us a file via double-click / Open Recent while a window already has a project open,
+  // open it in a new window so we never clobber the user's open project!
+  const parentMeta = metaOf(parentWin);
+  if (filePath && parentMeta && (parentMeta.currentPath || parentMeta.hasUnsavedChanges)) {
+    createWindow({ filePath: target, fresh: true });
+    return { ok: true, path: target };
+  }
+
+  return loadFileIntoWindow(parentWin, target);
+}
+
+ipcMain.handle('window:new', async (_event, options) => {
+  const opts = options && typeof options === 'object' ? options : {};
+  createWindow({
+    fresh: true,
+    joinElvis: typeof opts.joinElvis === 'string' && opts.joinElvis.trim() ? opts.joinElvis.trim() : undefined,
+  });
+  return { ok: true };
+});
+
+ipcMain.handle('window:openInNew', async (event) => {
+  return openProjectDialog(undefined, windowFromEvent(event), true);
+});
+
+ipcMain.handle('project:openDialog', async (event) => {
+  const win = windowFromEvent(event);
+  const { canceled, filePaths } = win
+    ? await dialog.showOpenDialog(win, { title: 'Open Project', properties: ['openFile'], filters: PROJECT_FILTERS })
+    : await dialog.showOpenDialog({ title: 'Open Project', properties: ['openFile'], filters: PROJECT_FILTERS });
+  if (canceled || filePaths.length === 0) return { ok: false, canceled: true };
+  const target = filePaths[0];
+  const already = findWindowByPath(target);
+  if (already && already !== win) {
+    if (already.isMinimized()) already.restore();
+    already.focus();
+    return { ok: false, canceled: true };
   }
   try {
     const buffer = await fs.readFile(target);
-    noteOpened(target);
-    send('file:opened', new Uint8Array(buffer), target);
-  } catch (error) {
-    dialog.showErrorBox('Could not open that project', String(error));
-  }
-}
-
-ipcMain.handle('project:openDialog', async () => {
-  const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
-    title: 'Open Project',
-    properties: ['openFile'],
-    filters: PROJECT_FILTERS,
-  });
-  if (canceled || filePaths.length === 0) return { ok: false, canceled: true };
-  try {
-    const buffer = await fs.readFile(filePaths[0]);
-    noteOpened(filePaths[0]);
-    return { ok: true, path: filePaths[0], bytes: new Uint8Array(buffer) };
+    noteOpened(win, target);
+    return { ok: true, path: target, bytes: new Uint8Array(buffer) };
   } catch (error) {
     dialog.showErrorBox('Could not open that project', String(error));
     return { ok: false };
   }
 });
 
-ipcMain.handle('project:save', async (_event, bytes, suggestedName, forceDialog) => {
-  let target = forceDialog ? null : currentPath;
+ipcMain.handle('project:save', async (event, bytes, suggestedName, forceDialog) => {
+  const win = windowFromEvent(event);
+  const meta = metaOf(win);
+  let target = forceDialog ? null : (meta?.currentPath ?? null);
   if (!target) {
-    const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+    const opts = {
       title: 'Save Project',
-      defaultPath: currentPath ?? suggestedName,
+      defaultPath: meta?.currentPath ?? suggestedName,
       filters: PROJECT_FILTERS,
-    });
+    };
+    const { canceled, filePath } = win ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts);
     if (canceled || !filePath) return { ok: false, canceled: true };
     target = filePath;
   }
   try {
     await fs.writeFile(target, Buffer.from(bytes));
-    noteOpened(target);
-    hasUnsavedChanges = false;
+    noteOpened(win, target);
+    if (meta) meta.hasUnsavedChanges = false;
     return { ok: true, path: target };
   } catch (error) {
     dialog.showErrorBox('Could not save that project', String(error));
@@ -310,12 +430,14 @@ ipcMain.handle('project:save', async (_event, bytes, suggestedName, forceDialog)
   }
 });
 
-ipcMain.handle('delta:export', async (_event, bytes, suggestedName) => {
-  const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+ipcMain.handle('delta:export', async (event, bytes, suggestedName) => {
+  const win = windowFromEvent(event);
+  const opts = {
     title: 'Export Delta',
     defaultPath: suggestedName,
     filters: DELTA_FILTERS,
-  });
+  };
+  const { canceled, filePath } = win ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts);
   if (canceled || !filePath) return { ok: false, canceled: true };
   try {
     await fs.writeFile(filePath, Buffer.from(bytes));
@@ -326,12 +448,14 @@ ipcMain.handle('delta:export', async (_event, bytes, suggestedName) => {
   }
 });
 
-ipcMain.handle('delta:import', async () => {
-  const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+ipcMain.handle('delta:import', async (event) => {
+  const win = windowFromEvent(event);
+  const opts = {
     title: 'Import Delta',
     properties: ['openFile'],
     filters: DELTA_FILTERS,
-  });
+  };
+  const { canceled, filePaths } = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
   if (canceled || filePaths.length === 0) return { ok: false, canceled: true };
   try {
     const buffer = await fs.readFile(filePaths[0]);
@@ -343,11 +467,13 @@ ipcMain.handle('delta:import', async () => {
 });
 
 ipcMain.handle('sheets:exportPdf', async (event, suggestedName) => {
-  const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+  const win = windowFromEvent(event);
+  const opts = {
     title: 'Export as PDF',
     defaultPath: `${suggestedName}.pdf`,
     filters: [{ name: 'PDF', extensions: ['pdf'] }],
-  });
+  };
+  const { canceled, filePath } = win ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts);
   if (canceled || !filePath) return { ok: false, canceled: true };
   try {
     const pdf = await event.sender.printToPDF({
@@ -368,9 +494,14 @@ ipcMain.handle('project:print', async (event) => {
   return { ok: true };
 });
 
-ipcMain.on('state:dirty', (_event, dirty) => {
-  hasUnsavedChanges = Boolean(dirty);
-  mainWindow?.setDocumentEdited?.(hasUnsavedChanges);
+ipcMain.on('state:dirty', (event, dirty) => {
+  const win = windowFromEvent(event);
+  const meta = metaOf(win);
+  const flag = Boolean(dirty);
+  if (meta) meta.hasUnsavedChanges = flag;
+  if (win && !win.isDestroyed()) {
+    win.setDocumentEdited?.(flag);
+  }
 });
 
 /* --- autosave / crash recovery ------------------------------------- */
@@ -402,26 +533,22 @@ ipcMain.handle('recovery:clear', async () => {
   return { ok: true };
 });
 
-ipcMain.handle('recovery:prompt', async (_event, when) => {
-  const choice = dialog.showMessageBoxSync(mainWindow, {
+ipcMain.handle('recovery:prompt', async (event, when) => {
+  const win = windowFromEvent(event);
+  const opts = {
     type: 'question',
     buttons: ['Restore', 'Discard'],
     defaultId: 0,
     cancelId: 1,
     message: 'PhotoTrack closed unexpectedly.',
     detail: `There are unsaved changes from ${when}. Restore them?`,
-  });
+  };
+  const choice = win ? dialog.showMessageBoxSync(win, opts) : dialog.showMessageBoxSync(opts);
   return { restore: choice === 0 };
 });
 
 /* ------------------------------------------------------------------ *
  * WoodWing Elvis sync
- *
- * Config (including any API key or password) is encrypted at rest with
- * Electron's `safeStorage`, which uses the OS keychain on macOS. It is
- * stored once here and never written into a project file, a recovery file,
- * or a delta — those all come from the renderer, which never holds this
- * config beyond what's needed to render the settings panel.
  * ------------------------------------------------------------------ */
 
 async function readElvisConfig() {
@@ -442,8 +569,6 @@ async function writeElvisConfig(config) {
   await fs.writeFile(ELVIS_CONFIG_FILE(), payload);
 }
 
-// The renderer normalises whatever is stored (src/lib/elvis/types.ts,
-// `normalizeElvisConfig`), so an empty object is a valid "not set up yet".
 const DEFAULT_ELVIS_CONFIG = {};
 
 ipcMain.handle('elvis:getConfig', async () => {
@@ -454,14 +579,17 @@ ipcMain.handle('elvis:setConfig', async (_event, config) => {
   try {
     await writeElvisConfig(config);
     elvis.forget();
+    // Broadcast updated Elvis credentials/settings to every open window.
+    for (const win of windows.keys()) {
+      sendTo(win, 'elvis:configChanged', config);
+    }
     return { ok: true };
   } catch (error) {
     return { ok: false, error: String(error) };
   }
 });
 
-// One client for the app's lifetime, so a login is reused across calls
-// rather than consuming a fresh Elvis API licence for every request.
+// One client for the app's lifetime, so all open windows reuse one Elvis session.
 const elvis = createElvisClient(electronTransport);
 
 ipcMain.handle('elvis:test', async (_event, config) => elvis.test(config));
@@ -483,22 +611,49 @@ ipcMain.handle('elvis:upload', async (_event, config, file) => elvis.upload(conf
 const pendingOpen = [];
 app.on('open-file', (event, filePath) => {
   event.preventDefault();
-  if (mainWindow) openProjectDialog(filePath);
-  else pendingOpen.push(filePath);
+  if (app.isReady()) {
+    void openProjectDialog(filePath, activeWindow(), false);
+  } else {
+    pendingOpen.push(filePath);
+  }
 });
 
 app.whenReady().then(() => {
-  createWindow();
   buildMenu();
   if (pendingOpen.length > 0) {
-    mainWindow?.webContents.once('did-finish-load', () => openProjectDialog(pendingOpen.shift()));
+    while (pendingOpen.length > 0) {
+      createWindow({ filePath: pendingOpen.shift(), fresh: true });
+    }
+  } else {
+    createWindow();
   }
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
 });
 
-app.on('before-quit', () => {
+app.on('before-quit', (event) => {
+  if (quitting) return;
+  const dirtyWindows = [...windows.entries()].filter(([w, m]) => !w.isDestroyed() && m.hasUnsavedChanges);
+  if (dirtyWindows.length > 0) {
+    const parent = dirtyWindows[0][0];
+    const count = dirtyWindows.length;
+    const choice = dialog.showMessageBoxSync(parent, {
+      type: 'warning',
+      buttons: ['Cancel', 'Quit Without Saving'],
+      defaultId: 0,
+      cancelId: 0,
+      message:
+        count === 1
+          ? 'You have unsaved changes in an open project.'
+          : `You have unsaved changes in ${count} open projects.`,
+      detail: 'Cancel to save your work first, or quit anyway.',
+    });
+    if (choice === 0) {
+      event.preventDefault();
+      return;
+    }
+  }
   quitting = true;
 });
 
