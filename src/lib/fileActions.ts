@@ -1,4 +1,5 @@
 import { useTrackerStore } from '@/state/useTrackerStore';
+import { useUiStore } from '@/state/ui';
 import { undo } from '@/state/history';
 import { buildDelta, mergeDelta } from './delta';
 import { getLastDeltaExportAt, setLastDeltaExportAt } from './deltaCursor';
@@ -83,6 +84,11 @@ function onPrintable(run: () => void) {
 }
 
 export function printAction() {
+  const ui = useUiStore.getState();
+  if (!ui.printLayoutOpen && (store().view === 'layout' || store().view === 'overview')) {
+    ui.openPrintLayout();
+    return;
+  }
   onPrintable(() => {
     const bridge = desktop();
     if (bridge) void bridge.print();

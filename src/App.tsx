@@ -40,6 +40,7 @@ import { ShotReviewModal } from '@/components/modals/ShotReviewModal';
 import { RenumberSlotsModal } from '@/components/modals/RenumberSlotsModal';
 import { RestorePointsModal } from '@/components/modals/RestorePointsModal';
 import { BulkCleanupModal } from '@/components/modals/BulkCleanupModal';
+import { PrintLayoutModal } from '@/components/modals/PrintLayoutModal';
 import { ExecutiveNotificationsHost } from '@/components/shell/ExecutiveNotifications';
 
 const STANDARD_VIEW_SHORTCUTS: ViewMode[] = ['layout', 'overview'];
@@ -76,6 +77,9 @@ export default function App() {
   const closeRestorePoints = useUiStore((s) => s.closeRestorePoints);
   const bulkCleanupOpen = useUiStore((s) => s.bulkCleanupOpen);
   const closeBulkCleanup = useUiStore((s) => s.closeBulkCleanup);
+  const printLayoutOpen = useUiStore((s) => s.printLayoutOpen);
+  const printLayoutSide = useUiStore((s) => s.printLayoutSide);
+  const closePrintLayout = useUiStore((s) => s.closePrintLayout);
   const renumberProp = renumberTarget ? docProperties[renumberTarget.side] : undefined;
 
   const modalOpen =
@@ -85,6 +89,7 @@ export default function App() {
     propertiesOpen ||
     restorePointsOpen ||
     bulkCleanupOpen ||
+    printLayoutOpen ||
     Boolean(fullScreenTarget) ||
     Boolean(qcMarkupTarget) ||
     Boolean(notifyExecTarget) ||
@@ -237,6 +242,11 @@ export default function App() {
       if (mod && key === 'o' && !desktop()) {
         e.preventDefault();
         void openProjectAction();
+        return;
+      }
+      if (mod && key === 'p' && !modalOpen) {
+        e.preventDefault();
+        printAction();
         return;
       }
       if (mod && !e.shiftKey && !e.altKey) {
@@ -468,6 +478,7 @@ export default function App() {
           onOpenProperties={() => useUiStore.getState().openProperties()}
         />
       )}
+      {printLayoutOpen && <PrintLayoutModal initialSide={printLayoutSide} onClose={closePrintLayout} />}
       {renumberTarget && renumberProp && (
         <RenumberSlotsModal
           prop={renumberProp}

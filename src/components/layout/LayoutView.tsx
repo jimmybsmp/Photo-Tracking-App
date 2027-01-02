@@ -20,6 +20,7 @@ import {
   Maximize2,
   PenTool,
   Plus,
+  Printer,
   RotateCcw,
   Search,
   Trash2,
@@ -232,7 +233,8 @@ export function LayoutView() {
           ui.pendingPhotoImport ||
           ui.renumberTarget ||
           ui.restorePointsOpen ||
-          ui.bulkCleanupOpen
+          ui.bulkCleanupOpen ||
+          ui.printLayoutOpen
         ) {
           return;
         }
@@ -658,6 +660,15 @@ export function LayoutView() {
                   >
                     <Trash2 size={12} />
                     <span>Clean Up…</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm no-print"
+                    onClick={() => useUiStore.getState().openPrintLayout(prop.id)}
+                    title={`Print ${prop.name} photos, shot numbers, ${prop.positionLabel.replace(/\s*#$/, '').toLowerCase()}s & Alts — scaled to your chosen images per page (⌘P)`}
+                  >
+                    <Printer size={12} />
+                    <span>Print…</span>
                   </button>
                 </>
               )}

@@ -56,6 +56,13 @@ import {
   saveRestorePoint,
 } from '@/lib/snapshots';
 import { analyzePropertyPhotos, detectImportBatches, matchCleanupRows } from '@/lib/cleanup';
+import {
+  buildPrintCardItems,
+  buildPrintSlots,
+  getPaperDimensionsMm,
+  paginate,
+  printCardDensity,
+} from '@/lib/printLayout';
 import { getIdentity, setIdentity } from '@/lib/identity';
 import { buildDelta, mergeDelta } from '@/lib/delta';
 import { normalizeElvisConfig, type ElvisConfig } from '@/lib/elvis/types';
@@ -2054,6 +2061,77 @@ async function main() {
         afterPropDeleteAll.rowIds.length === 0 &&
         Object.keys(afterPropDeleteAll.assets).length === 0 &&
         afterPropDeleteAll.properties[drillId].archived === true,
+    );
+  }
+
+  // Print Layout pagination, Alt ordering, images-per-page scaling & paper geometry
+  console.log('\nPrint Layout pagination & scaling');
+  {
+    const s = useTrackerStore.getState();
+    s.newProject();
+    // Simulate a 15-slide Press Release where every slide has 1 Main Select + 2 Alts (= 45 shots) plus 2 unplaced shots
+    for (let slide = 1; slide <= 15; slide++) {
+      const mId = s.addRow({ propIds: ['pr'], position: String(slide), selectType: 'main', shotNum: `PR_${String(slide).padStart(2, '0')}_SEL` });
+      s.addRow({ propIds: ['pr'], position: String(slide), selectType: 'alt', shotNum: `PR_${String(slide).padStart(2, '0')}_ALT1`, afterRowId: mId });
+      s.addRow({ propIds: ['pr'], position: String(slide), selectType: 'alt', shotNum: `PR_${String(slide).padStart(2, '0')}_ALT2`, afterRowId: mId });
+    }
+    s.addRow({ propIds: ['pr'], position: '', selectType: 'main', shotNum: 'PR_UNPLACED_1' });
+    s.addRow({ propIds: ['pr'], position: '', selectType: 'alt', shotNum: 'PR_UNPLACED_2' });
+
+    const doc = useTrackerStore.getState().doc;
+    const placedSlots = buildPrintSlots(doc, 'pr', { includeAlts: true, includeUnplaced: false });
+    const withUnplacedSlots = buildPrintSlots(doc, 'pr', { includeAlts: true, includeUnplaced: true });
+    const mainsOnlySlots = buildPrintSlots(doc, 'pr', { includeAlts: false, includeUnplaced: false });
+
+    const allCards = buildPrintCardItems(placedSlots);
+    const mainsOnlyCards = buildPrintCardItems(mainsOnlySlots);
+
+    check(
+      'buildPrintSlots respects includeAlts & includeUnplaced and keeps exact slide order (1..15)',
+      placedSlots.length === 15 &&
+        withUnplacedSlots.length === 16 &&
+        allCards.length === 45 &&
+        mainsOnlyCards.length === 15 &&
+        allCards[0].position === '1' &&
+        allCards[0].role === 'main' &&
+        allCards[1].position === '1' &&
+        allCards[1].role === 'alt' &&
+        allCards[1].roleIndex === 1 &&
+        allCards[2].roleIndex === 2 &&
+        allCards[3].position === '2' &&
+        allCards[3].role === 'main',
+      { placedCount: placedSlots.length, cardCount: allCards.length, first4: allCards.slice(0, 4) },
+    );
+
+    const pagesAt6 = paginate(allCards, 6);
+    const pagesAt12 = paginate(allCards, 12);
+    const pagesAt20 = paginate(allCards, 20);
+    const slotRowPages = paginate(placedSlots, 4);
+    check(
+      'paginate scales a 45-photo Press Release accurately across 6/pg (8 pgs), 12/pg (4 pgs), 20/pg (3 pgs), and 4 slides/pg (4 pgs)',
+      pagesAt6.length === 8 &&
+        pagesAt6[7].length === 3 &&
+        pagesAt12.length === 4 &&
+        pagesAt12[3].length === 9 &&
+        pagesAt20.length === 3 &&
+        pagesAt20[2].length === 5 &&
+        slotRowPages.length === 4 &&
+        slotRowPages[3].length === 3,
+      { p6: pagesAt6.length, p12: pagesAt12.length, p20: pagesAt20.length, rows4: slotRowPages.length },
+    );
+
+    const letterLand = getPaperDimensionsMm('letter', 'landscape');
+    const tabloidPort = getPaperDimensionsMm('tabloid', 'portrait');
+    check(
+      'getPaperDimensionsMm & printCardDensity compute exact physical dimensions and density tiers',
+      letterLand.widthMm === 279.4 &&
+        letterLand.heightMm === 215.9 &&
+        tabloidPort.widthMm === 279.4 &&
+        tabloidPort.heightMm === 431.8 &&
+        printCardDensity(4) === 'spacious' &&
+        printCardDensity(12) === 'normal' &&
+        printCardDensity(20) === 'compact' &&
+        printCardDensity(30) === 'micro',
     );
   }
 

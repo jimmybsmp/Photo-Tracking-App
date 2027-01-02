@@ -330,8 +330,9 @@ function FileMenu({ dlStatus, onDownload }: { dlStatus: string | null; onDownloa
           {item('Export changes for another unit…', exportDeltaAction)}
           {item('Import changes from another unit…', importDeltaAction)}
           <div className="menu-sep" />
-          {item('Print sheet or layout…', printAction, '⌘P')}
-          {isDesktop() && item('Export sheet or layout as PDF…', exportPdfAction)}
+          {item('Print Layout (Scale & Pages)…', () => useUiStore.getState().openPrintLayout(), '⌘P')}
+          {item('Print current sheet / report…', printAction)}
+          {isDesktop() && item('Export current view as PDF…', exportPdfAction)}
           {!isDesktop() && (
             <>
               <div className="menu-sep" />

@@ -80,6 +80,11 @@ interface UiStore {
   bulkCleanupOpen: boolean;
   openBulkCleanup: () => void;
   closeBulkCleanup: () => void;
+  /** Open the scaled Print Layout Studio modal. */
+  printLayoutOpen: boolean;
+  printLayoutSide: string | null;
+  openPrintLayout: (side?: string | null) => void;
+  closePrintLayout: () => void;
 }
 
 export const useUiStore = create<UiStore>((set, get) => ({
@@ -151,4 +156,12 @@ export const useUiStore = create<UiStore>((set, get) => ({
   bulkCleanupOpen: false,
   openBulkCleanup: () => set({ bulkCleanupOpen: true }),
   closeBulkCleanup: () => set({ bulkCleanupOpen: false }),
+  printLayoutOpen: false,
+  printLayoutSide: null,
+  openPrintLayout: (side) =>
+    set((s) => ({
+      printLayoutOpen: true,
+      printLayoutSide: side ?? s.activePropertyId,
+    })),
+  closePrintLayout: () => set({ printLayoutOpen: false }),
 }));

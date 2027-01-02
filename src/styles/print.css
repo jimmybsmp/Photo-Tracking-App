@@ -141,3 +141,71 @@
     box-shadow: none !important;
   }
 }
+
+/* --- Print Layout Composer exact multi-page paper output --- */
+@media print {
+  body.pl-printing-active .app > :not(.pl-modal-backdrop) {
+    display: none !important;
+  }
+  body.pl-printing-active .pl-modal-backdrop {
+    position: static !important;
+    inset: auto !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    background: #ffffff !important;
+    display: block !important;
+  }
+  body.pl-printing-active .pl-shell {
+    width: auto !important;
+    height: auto !important;
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    background: #ffffff !important;
+    display: block !important;
+    overflow: visible !important;
+  }
+  body.pl-printing-active .pl-body {
+    display: block !important;
+  }
+  body.pl-printing-active .pl-preview-scroll {
+    padding: 0 !important;
+    margin: 0 !important;
+    background: #ffffff !important;
+    overflow: visible !important;
+    display: block !important;
+  }
+  body.pl-printing-active .pl-sheets-container {
+    display: block !important;
+    gap: 0 !important;
+    width: auto !important;
+  }
+  body.pl-printing-active .pl-sheet {
+    width: var(--pl-w-mm) !important;
+    height: var(--pl-h-mm) !important;
+    aspect-ratio: auto !important;
+    padding: 8mm 9mm !important;
+    margin: 0 !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    page-break-after: always;
+    break-after: page;
+    page-break-inside: avoid;
+    break-inside: avoid;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  body.pl-printing-active .pl-sheet:last-child {
+    page-break-after: auto;
+    break-after: auto;
+  }
+  body.pl-printing-active .pl-sheet-prop-badge,
+  body.pl-printing-active .pl-card,
+  body.pl-printing-active .pl-card-head,
+  body.pl-printing-active .pl-card-role,
+  body.pl-printing-active .pl-card-status,
+  body.pl-printing-active .pl-slot-row {
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+}
